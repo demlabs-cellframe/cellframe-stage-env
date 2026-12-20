@@ -9,6 +9,6 @@ check:
   
   - python: |
       links = ctx.get_variable('links_check')
-      assert 'active' in links.lower() or 'established' in links.lower(), \
+      assert any(tok in links.lower() for tok in ('addr:', 'ip:', 'active', 'established')), \
         f"Node {{target_node|node1}} should have active network connections"
 

@@ -42,6 +42,9 @@ class ConfigGenerator:
         if version_dir is None:
             stage_config = self.config_loader.load_stage_config()
             version_dir = stage_config.get('genesis_version', 'stable')
+        # load_stage_config auto-casts numeric-looking values (e.g. "6.0") to float;
+        # genesis_version is always a directory name → coerce to str.
+        version_dir = str(version_dir)
         self.version_dir = version_dir
         
         # Load paths from config
@@ -60,16 +63,25 @@ class ConfigGenerator:
         self.data_cache = self.cache_dir / "data"
         self.certs_cache = self.cache_dir / "certs"
         
-        # Derive dap-sdk branch from genesis_version (v5.8 -> release-5.8)
-        sdk_branch = self._sdk_branch_from_version(version_dir)
+        # dap-sdk branch: [paths] sdk_git_branch (default "auto" — derived from genesis version)
+        raw_branch = (paths_config.get("sdk_git_branch") or "").strip()
+        if raw_branch and raw_branch.lower() != "auto":
+            sdk_branch = raw_branch
+        else:
+            sdk_branch = self._sdk_branch_from_version(version_dir)
 
-        # Initialize cert generator with correct certs path
+        # Initialize cert generator with correct certs path; pass paths_config so
+        # cf-tools Dockerfile picks up non-monorepo SDK layouts via build-args.
         self.cert_generator = CertGenerator(base_path, certs_dir=self.certs_cache,
-                                            dap_sdk_branch=sdk_branch)
+                                            dap_sdk_branch=sdk_branch,
+                                            paths_config=paths_config)
         
         # Template directories: versioned first, then common fallback
         self.templates_dir = base_path / "config" / "templates"
         self.versioned_templates_dir = self.templates_dir / version_dir
+        # Custom templates directory (set by NetworkManager from suite)
+        self.custom_templates_dir = None
+        self.custom_topology_dir = None
         
         logger.debug("config_generator_initialized", base_path=str(base_path), version_dir=version_dir)
     
@@ -81,13 +93,32 @@ class ConfigGenerator:
             if suffix.endswith(".x"):
                 suffix = suffix[:-2] + ".0"
             return f"release-{suffix}"
-        return "release-6.0"
+        # stable/unknown — align with current node mainline (see [paths] sdk_git_branch)
+        return "current"
 
     def _resolve_template(self, relative_path: str) -> Optional[Path]:
-        """Find template file/dir: versioned directory first, then common fallback."""
+        """Find template file/dir: custom > versioned > common."""
+        # 1. Custom templates (versioned)
+        if self.custom_templates_dir:
+            logger.info("resolve_template_custom", relative=relative_path, custom_dir=str(self.custom_templates_dir))
+            custom_versioned = self.custom_templates_dir / self.versioned_templates_dir.name / relative_path
+            if custom_versioned.exists():
+                logger.info("resolve_template_found_custom_versioned", path=str(custom_versioned))
+                return custom_versioned
+            # 2. Custom templates (common)
+            custom_common = self.custom_templates_dir / relative_path
+            if custom_common.exists():
+                logger.info("resolve_template_found_custom_common", path=str(custom_common))
+                return custom_common
+            logger.info("resolve_template_custom_not_found", relative=relative_path)
+        else:
+            logger.info("resolve_template_no_custom_dir", relative=relative_path)
+        # 3. Default versioned
         versioned = self.versioned_templates_dir / relative_path
         if versioned.exists():
+            logger.info("resolve_template_found_default_versioned", path=str(versioned))
             return versioned
+        # 4. Default common
         common = self.templates_dir / relative_path
         if common.exists():
             return common
@@ -167,8 +198,14 @@ class ConfigGenerator:
             logger.info("using_base_template", path=str(base_cfg_template), version=self.version_dir)
             
             for node in nodes:
+                # Derive consensus_section for base template rendering
+                # (same logic as in chain config section below)
+                _ct_raw = getattr(topology.consensus, 'type', 'chipchain')
+                _cs = {'chipchain': 'chipchain', 'esbocs': 'esbocs', 'pos': 'esbocs'}.get(_ct_raw, _ct_raw)
                 context = {
                     'node_ip': node.ip_address,
+                    'seed_mode': 'true' if node.is_seed_node else 'false',
+                    'consensus_section': _cs,
                 }
                 logger.info("generating_cellframe_node_cfg", 
                            node_id=node.node_id, 
@@ -178,6 +215,10 @@ class ConfigGenerator:
                 node_etc_base = self.configs_cache / f"node{node.node_id}"
                 node_etc_base.mkdir(parents=True, exist_ok=True)
                 base_cfg_path = node_etc_base / "cellframe-node.cfg"
+                # Docker bind-mounts can leave an empty directory here instead of a file;
+                # remove it before writing so write_text() does not raise IsADirectoryError.
+                if base_cfg_path.is_dir():
+                    shutil.rmtree(base_cfg_path)
                 base_cfg_path.write_text(node_cfg_content)
                 logger.debug("base_config_generated", node_id=node.node_id)
                 
@@ -241,9 +282,18 @@ class ConfigGenerator:
             seed_nodes_hosts = "[]"
             seed_nodes_aliases = "[]"
         
-        # Permanent nodes hosts - only root nodes (network infrastructure)
-        if root_nodes:
-            hosts_list = ','.join([f"{n.ip_address}:{n.node_port}" for n in root_nodes])
+        # Permanent links: for ChipChain include ROOT+MASTER so validators can
+        # exchange START_SYNC/SUBMIT over direct streams. Without master permanent
+        # links, masters often stay in NET_STATE_LINKS with active:0.
+        # Keep ROOT+MASTER for all consensuses — extra permanent links are harmless.
+        permanent_nodes = [
+            n for n in nodes
+            if n.is_seed_node or (getattr(n, 'consensus_participation', False) and not n.is_seed_node)
+        ]
+        if not permanent_nodes:
+            permanent_nodes = list(root_nodes)
+        if permanent_nodes:
+            hosts_list = ','.join([f"{n.ip_address}:{n.node_port}" for n in permanent_nodes])
             permanent_nodes_hosts = f"[{hosts_list}]"
         else:
             permanent_nodes_hosts = "[]"
@@ -263,9 +313,20 @@ class ConfigGenerator:
             # Collect validator addresses (only for zerochain - mainchain uses PoS without explicit validators list)
             validator_addrs = self._collect_validator_addresses(nodes, network_name)
             root_nodes_addrs = self._collect_root_node_addresses(nodes, network_name)
+            permanent_nodes_addrs = self._collect_permanent_node_addresses(nodes, network_name)
+            # Ensure hosts/addrs stay aligned: rebuild hosts from the same node set
+            # used for permanent addrs (seed + consensus masters, topology order).
+            _perm_nodes = [
+                n for n in nodes
+                if n.is_seed_node or (n.consensus_participation and not n.is_seed_node)
+            ] or [n for n in nodes if n.is_seed_node]
+            if _perm_nodes:
+                permanent_nodes_hosts = "[" + ",".join(
+                    f"{n.ip_address}:{n.node_port}" for n in _perm_nodes
+                ) + "]"
             
-            # Collect MASTER node addresses for mainchain ESBocs validators
-            # CRITICAL: Mainchain ESBocs requires validators_addrs for initialization
+            # Collect MASTER node addresses for mainchain Chipchain validators
+            # CRITICAL: Mainchain Chipchain requires validators_addrs for initialization
             # Even though we use PoS, SDK still checks validators_addrs if min_validators_count > 0
             # We collect MASTER nodes (consensus_participation but not seed_node) as validators
             master_validator_nodes = [n for n in nodes if n.consensus_participation and not n.is_seed_node]
@@ -301,6 +362,38 @@ class ConfigGenerator:
             root_nodes_count = len([n for n in nodes if n.is_seed_node])
             auth_certs_number = root_nodes_count
             auth_certs_number_verify = max(1, root_nodes_count // 2 + 1)
+
+            # Derive consensus section name from consensus.type
+            # Maps consensus type to the INI section name expected by the SDK
+            # SDK reads config sections by name: consensus=chipchain -> [chipchain], consensus=esbocs -> [esbocs]
+            # 'pos' is an alias for the old ESBocs consensus (backward compatibility)
+            consensus_type_raw = getattr(topology.consensus, 'type', 'chipchain')
+            consensus_section = {
+                'chipchain': 'chipchain',
+                'esbocs': 'esbocs',
+                'pos': 'esbocs',  # backward compat: pos maps to esbocs section name
+            }.get(consensus_type_raw, consensus_type_raw)
+            logger.info("consensus_section_derived",
+                       consensus_type=consensus_type_raw,
+                       consensus_section=consensus_section)
+
+            # ChipChain zerochain uses auth_certs_prefix=<net>.root and loads
+            # stagenet.root.0 .. root.(N-1) for each validators_addrs entry.
+            # Putting master addresses there makes init look for stagenet.root.5+
+            # and fail with "Can't init consensus, error -3" → no networks at all.
+            if consensus_section == 'chipchain':
+                zerochain_validators_addrs = root_nodes_addrs
+                # Full quorum from genesis (topology consensus.min_validators, default 3/5).
+                topo_min = getattr(topology.consensus, 'min_validators', None) or 3
+                zerochain_min_validators_count = int(topo_min)
+                logger.info(
+                    "zerochain_validators_chipchain_roots_only",
+                    root_count=root_nodes_count,
+                    min_validators_count=zerochain_min_validators_count,
+                )
+            else:
+                zerochain_validators_addrs = validator_addrs
+                zerochain_min_validators_count = mainchain_min_validators_count
             
             # Get minimum_fee from config (default 0.1 for production, can be overridden in config)
             stage_config = self.config_loader.load_stage_config()
@@ -310,22 +403,30 @@ class ConfigGenerator:
             # CRITICAL: genesis_mode, static_genesis_event, fee_addr will be set per-node
             # All parameters are configurable via topology.consensus section
             base_chain_context = {
+                # Consensus section name (determines [chipchain] or [esbocs] in chain configs)
+                'consensus_section': consensus_section,
                 # Validator addresses
-                'validators_addrs': validator_addrs,  # Used for zerochain (all validators: root + master)
+                'validators_addrs': zerochain_validators_addrs,
                 'mainchain_validators_addrs': master_validator_addrs,  # Used for mainchain (master node addresses)
                 'root_nodes_addrs': root_nodes_addrs,
+                'permanent_nodes_addrs': permanent_nodes_addrs,  # ALL validator nodes (root+master) for direct streams
                 # DAG-PoA parameters (zerochain)
                 'auth_certs_number': auth_certs_number,
                 'auth_certs_number_verify': auth_certs_number_verify,
+                'auth_certs_count': root_nodes_count if consensus_section == 'chipchain' else None,
                 # Genesis hashes (filled dynamically)
                 'static_genesis_event': '',  # Will be set per-node after genesis event creation
                 'is_static_genesis_event': 'false',  # Will be set per-node after genesis event creation
                 'static_genesis_block': '',  # Will be set per-node after genesis block creation
                 'is_static_genesis_block': 'false',  # Will be set per-node after genesis block creation
                 'fee_addr': '',  # Will be set per-node after fee wallet creation
-                # ESBocs consensus parameters (from topology.consensus)
-                'min_validators_count': mainchain_min_validators_count,  # Calculated from master_nodes_count
-                'poa_mode': 'false',  # PoS mode: auth certs auto-delegated, get GlobalDB write permissions
+                # Chipchain consensus parameters (from topology.consensus)
+                'min_validators_count': zerochain_min_validators_count,
+                'bootstrap_min_validators_count': zerochain_min_validators_count,
+                'mainchain_min_validators_count': mainchain_min_validators_count,
+                'master_count': master_validators_count,
+                'root_count': root_nodes_count,
+                'poa_mode': 'true',  # PoA mode: use pre-configured validator list from certs (no stake service required)
                 # Auto-generate auth_certs_prefix from network_name if not specified
                 'auth_certs_prefix': topology.consensus.auth_certs_prefix or f"{network_name}.master",
                 'new_round_delay': topology.consensus.new_round_delay,
@@ -335,6 +436,8 @@ class ConfigGenerator:
                 'round_attempts_max': getattr(topology.consensus, 'round_attempts_max', 2),
                 'round_attempt_timeout': getattr(topology.consensus, 'round_attempt_timeout', 5),
                 'consensus_debug': 'true' if getattr(topology.consensus, 'consensus_debug', True) else 'false',
+                'use_chipmunk_aggregated': 'true' if getattr(topology.consensus, 'use_chipmunk_aggregated', False) else 'false',
+                'cell_size_threshold': getattr(topology.consensus, 'cell_size_threshold', 0),
                 # Fee parameters
                 'minimum_fee': str(minimum_fee),  # Default from config (0.1), can be changed by scenario
                 # Network identity
@@ -372,6 +475,10 @@ class ConfigGenerator:
                 # Certificate format: stagenet.root.pvt.0 (not pvt.stagenet.root.0!)
                 root_idx = node.node_id - 1  # node1→0, node2→1
                 events_sign_cert = f"{network_name}.root.pvt.{root_idx}"
+                # When zerochain runs ChipChain (not DAG-PoA), roots also need
+                # blocks-sign-cert — chipchain reads it from network [chipchain].
+                if base_chain_context and base_chain_context.get('consensus_section') == 'chipchain':
+                    blocks_sign_cert = events_sign_cert
                 logger.debug("events_sign_cert_prepared", node_id=node.node_id, cert=events_sign_cert)
             
             if node.consensus_participation and not node.is_seed_node:  # MASTER nodes
@@ -382,18 +489,27 @@ class ConfigGenerator:
                 blocks_sign_cert = f"{network_name}.master.pvt.{master_idx}"
                 logger.debug("blocks_sign_cert_prepared", node_id=node.node_id, master_idx=master_idx, root_count=root_nodes_count, cert=blocks_sign_cert)
             
-            # Render template with node-specific context
+            # Render template with node-specific context.
+            # permanent_nodes_addrs / permanent_nodes_hosts are required for
+            # the v5.7+ node binary to form direct links between ALL validator nodes
+            # (root + master) for chipchain START_SYNC message exchange.
+            # Without permanent links, master nodes cannot establish direct streams.
+            permanent_nodes_addrs = base_chain_context['permanent_nodes_addrs'] if base_chain_context else "[]"
             network_context = {
                 'network_name': network_name,
                 'network_id': base_chain_context['network_id'] if base_chain_context else '0x0000000000001234',
                 'native_ticker': base_chain_context['native_ticker'] if base_chain_context else 'TCELL',
                 'collecting_level': base_chain_context['collecting_level'] if base_chain_context else 10.0,
+                'consensus_section': base_chain_context['consensus_section'] if base_chain_context else 'chipchain',
                 'node_role': node_role,
                 'seed_nodes_aliases': seed_nodes_aliases,
                 'seed_nodes_hosts': seed_nodes_hosts,
+                'permanent_nodes_addrs': permanent_nodes_addrs,
                 'permanent_nodes_hosts': permanent_nodes_hosts,
                 'events_sign_cert': events_sign_cert,
-                'blocks_sign_cert': blocks_sign_cert
+                'blocks_sign_cert': blocks_sign_cert,
+                'use_chipmunk_aggregated': base_chain_context.get('use_chipmunk_aggregated', 'false') if base_chain_context else 'false',
+                'cell_size_threshold': base_chain_context.get('cell_size_threshold', 0) if base_chain_context else 0,
             }
             config_content = network_template.render(**network_context)
             
@@ -503,7 +619,7 @@ class ConfigGenerator:
             'validators_addrs': custom_validators_addrs,  # For zerochain compatibility
             'mainchain_validators_addrs': custom_validators_addrs,  # CRITICAL: For main.cfg.j2 template
             'min_validators_count': calculated_min_validators,  # CRITICAL: must match validators count
-            'poa_mode': 'false',  # PoS mode: auth certs auto-delegated for GlobalDB permissions
+            'poa_mode': 'true',  # PoA mode: use pre-configured validator list from certs (no stake service required)
             'root_nodes_addrs': root_nodes_addrs,
             'auth_certs_number': auth_certs_number,
             'auth_certs_number_verify': auth_certs_number_verify,
@@ -669,22 +785,22 @@ class ConfigGenerator:
         """
         Collect validator addresses from generated certificates.
         
-        ESBocs validators are nodes with consensus_participation=true (master nodes).
+        Chipchain validators are nodes with consensus_participation=true (master nodes).
         
         Args:
             nodes: List of node configurations
             network_name: Network name
             
         Returns:
-            Comma-separated list of validator addresses (for ESBocs consensus)
+            Comma-separated list of validator addresses (for Chipchain consensus)
         """
         validator_addrs = []
         
-        # Collect addresses for nodes participating in ESBocs consensus (master nodes)
+        # Collect addresses for nodes participating in Chipchain consensus (master nodes)
         validator_nodes = [n for n in nodes if n.consensus_participation]
         
         for node in validator_nodes:
-            # Validator nodes use validator_addr.txt for ESBocs consensus
+            # Validator nodes use validator_addr.txt for Chipchain consensus
             addr_file = self.certs_cache / f"node{node.node_id}" / "validator_addr.txt"
             
             if addr_file.exists():
@@ -761,7 +877,56 @@ class ConfigGenerator:
                    addresses=result[:50] + "..." if len(result) > 50 else result)
         
         return result
-    
+
+    def _collect_permanent_node_addresses(
+        self,
+        nodes: List[NodeConfig],
+        network_name: str
+    ) -> str:
+        """
+        Collect addresses for permanent links.
+
+        ChipChain: ROOT + MASTER (direct streams for consensus packets).
+        Other consensuses: ROOT only (masters discover via nodelist).
+        """
+        permanent_addrs = []
+
+        # Prefer chipchain-aware selection when topology is available via nodes' roles
+        # Include any consensus participant (root seed + master validators).
+        # Full nodes are excluded.
+        permanent_nodes = [
+            n for n in nodes
+            if n.is_seed_node or (n.consensus_participation and not n.is_seed_node)
+        ]
+        # If somehow empty, fall back to seeds only
+        if not permanent_nodes:
+            permanent_nodes = [n for n in nodes if n.is_seed_node]
+
+        for node in permanent_nodes:
+            addr_file = self.certs_cache / f"node{node.node_id}" / "node_addr.txt"
+
+            if not addr_file.exists():
+                fallback_file = self.base_path / "cache" / "certs" / f"node{node.node_id}" / "node_addr.txt"
+                if fallback_file.exists():
+                    addr_file = fallback_file
+
+            if addr_file.exists():
+                try:
+                    addr = addr_file.read_text().strip()
+                    if addr:
+                        permanent_addrs.append(addr)
+                except Exception as e:
+                    logger.warning("failed_to_read_permanent_node_addr",
+                                 node_id=node.node_id,
+                                 error=str(e))
+
+        result = f"[{','.join(permanent_addrs)}]"
+        logger.info("permanent_node_addresses_collected",
+                   count=len(permanent_addrs),
+                   addresses=result[:80] + "..." if len(result) > 80 else result)
+
+        return result
+
     def _generate_node_config(
         self,
         node: NodeConfig,
@@ -885,16 +1050,23 @@ events_sign_cert=node-{node.node_id}-cert
 
 """
         
-        # Add ESBocs blocks-sign-cert for MASTER nodes ONLY (not ROOT nodes)
-        # CRITICAL: Only MASTER nodes participate in ESBocs consensus
-        # ROOT nodes use DAG-PoA for zerochain, not ESBocs
+        # Add consensus blocks-sign-cert for MASTER nodes ONLY (not ROOT nodes)
+        # CRITICAL: Only MASTER nodes participate in mainchain consensus (Chipchain/ESBOCS)
+        # ROOT nodes use DAG-PoA for zerochain, not mainchain consensus
         if node.consensus_participation and not node.is_seed_node and network_name:
+            # Derive consensus section name from topology (same logic as _generate_network_configs)
+            consensus_type_raw = getattr(topology.consensus, 'type', 'chipchain')
+            consensus_section = {
+                'chipchain': 'chipchain',
+                'esbocs': 'esbocs',
+                'pos': 'esbocs',
+            }.get(consensus_type_raw, consensus_type_raw)
             # Calculate master_idx based on actual root_nodes_count from topology dict
             root_node_cfg = topology.topology.get('root', None)
             root_nodes_count = root_node_cfg.count if root_node_cfg else 0
             master_idx = node.node_id - root_nodes_count - 1
             # Format: stagenet.master.pvt.0 (matches certificate file names)
-            config_content += f"""[esbocs]
+            config_content += f"""[{consensus_section}]
 # Blocks signing certificate (validator-specific)
 # Certificate format: {network_name}.master.pvt.N
 blocks-sign-cert={network_name}.master.pvt.{master_idx}
@@ -939,6 +1111,23 @@ blocks-sign-cert={network_name}.master.pvt.{master_idx}
                    count=node_count,
                    root_count=root_count)
         
+        # ALWAYS clean stale cert directories before checking/generating.
+        # The cert-generator (cf-cert-generator) may create more directories
+        # than node_count based on its internal logic. Stale directories from
+        # previous topologies cause _collect_validator_addresses to read
+        # wrong addresses for mainchain authorized_nodes_addrs.
+        if self.certs_cache.exists():
+            for stale_dir in sorted(self.certs_cache.iterdir()):
+                if stale_dir.is_dir() and stale_dir.name.startswith("node"):
+                    try:
+                        stale_id = int(stale_dir.name.replace("node", ""))
+                        if stale_id > node_count:
+                            logger.info("removing_stale_cert_dir",
+                                       dir=stale_dir.name, node_count=node_count)
+                            shutil.rmtree(stale_dir)
+                    except ValueError:
+                        pass
+        
         # Check if ALL required certificates exist (not just any cert)
         certs_complete = self.cert_generator.certs_exist(
             node_count=node_count,
@@ -957,8 +1146,23 @@ blocks-sign-cert={network_name}.master.pvt.{master_idx}
                 network_name=network_name,
                 node_count=node_count,
                 root_count=root_count,
-                network_id=topology.network.network_id
+                network_id=topology.network.network_id,
+                validator_sig_type=getattr(topology.consensus, 'validator_cert_type', 'sig_dil'),
             )
+            
+            # Remove stale cert directories created by cert-generator.
+            # cf-cert-generator may create more dirs than node_count.
+            if self.certs_cache.exists():
+                for stale_dir in self.certs_cache.iterdir():
+                    if stale_dir.is_dir() and stale_dir.name.startswith("node"):
+                        try:
+                            stale_id = int(stale_dir.name.replace("node", ""))
+                            if stale_id > node_count:
+                                logger.info("removing_post_gen_stale_cert_dir",
+                                           dir=stale_dir.name, node_count=node_count)
+                                shutil.rmtree(stale_dir)
+                        except ValueError:
+                            pass
             
             # Validate generated certificates
             missing = self.cert_generator._get_missing_certs(node_count, root_count, network_name)
@@ -1047,7 +1251,7 @@ blocks-sign-cert={network_name}.master.pvt.{master_idx}
         if self.data_cache.exists():
             try:
                 import docker
-                docker_client = docker.from_env()
+                docker_client = docker.from_env(timeout=30)
                 logger.debug("cleaning_data_cache_with_docker", path=str(self.data_cache))
                 
                 target_path = f"{CLEANUP_MOUNT_PATH}/data"

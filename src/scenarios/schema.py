@@ -460,12 +460,27 @@ class WaitForDatumStep(BaseModel):
     network: str = Field("{{network_name}}", description="Network name (Jinja2 template, resolved from context)")
     chain: str = Field("main", description="Chain name")
     check_master_nodes: bool = Field(True, description="Check master nodes for verification and blocks")
-    timeout_total: int = Field(300, description="Total timeout in seconds")
-    timeout_mempool: int = Field(60, description="Timeout for mempool stage")
-    timeout_verification: int = Field(120, description="Timeout after verification")
-    timeout_in_blocks: int = Field(180, description="Timeout after appearing in blocks")
+    timeout_total: int = Field(
+        300,
+        description="Total timeout in seconds",
+        validation_alias=AliasChoices("timeout_total", "timeout"),
+    )
+    timeout_mempool: int = Field(240, description="Timeout for mempool stage (seconds)")
+    timeout_verification: int = Field(180, description="Timeout after verification (seconds)")
+    timeout_in_blocks: int = Field(180, description="Timeout after appearing in blocks (seconds)")
     check_interval: int = Field(2, description="Check interval in seconds")
     save_status: Optional[str] = Field(None, description="Variable name to save final status")
+
+
+class WaitForTxStep(BaseModel):
+    """Wait for a transaction to be processed through mempool and reach the chain."""
+    wait_for_tx: str = Field(..., description="Transaction hash to wait for")
+    expected_status: str = Field("success", description="Expected status: 'success' or 'failure'")
+    node: Optional[str] = Field(None, description="Node to check on")
+    network: Optional[str] = Field(None, description="Network name")
+    chain: Optional[str] = Field(None, description="Chain name")
+    timeout_per_stage: int = Field(60, description="Timeout per verification stage in seconds")
+    check_interval: int = Field(2, description="Check interval in seconds")
 
 
 class NetworkWaitStep(BaseModel):
@@ -664,7 +679,7 @@ class StepGroup(BaseModel):
 # CustomOperandStep MUST be LAST — it is a catch-all populated by the parser's
 # pre-processing pass and will never appear in raw YAML directly.
 TestStep = Union[
-    NetworkWaitStep, WaitForDatumStep, SnapshotStep, DockerExecStep, DockerOpStep, DpkgStep,
+    NetworkWaitStep, WaitForDatumStep, WaitForTxStep, SnapshotStep, DockerExecStep, DockerOpStep, DpkgStep,
     CLIStep, RPCStep, PythonStep, PrintStep, BashStep, ToolStep, LoopStep, StepGroup,
     SetStep, IfStep, WhileStep, SwitchStep, ForStep,
     ConfigStep, MetricStep, MetricsTableStep,
@@ -732,6 +747,16 @@ class SuiteDescriptor(BaseModel):
     # injected into every cellframe-node container's environment.  Per-node
     # ``environment`` from node_compose/node_compose_gen takes priority.
     env_file: Optional[str] = Field(None, description="Path to .env file (relative to suite dir) applied to all nodes")
+
+    # Custom templates directory (overrides default ESBOCS templates)
+    custom_templates_dir: Optional[str] = Field(None, description="Path to custom Jinja2 templates directory (relative to suite dir)")
+    
+    # Custom topology directory
+    custom_topology_dir: Optional[str] = Field(None, description="Path to custom topology templates (relative to suite dir)")
+    
+    # Custom genesis scenarios
+    custom_genesis_scenario: Optional[str] = Field(None, description="Custom phase2 genesis scenario filename")
+    custom_phase1_scenario: Optional[str] = Field(None, description="Custom phase1 genesis scenario filename")
 
     # Ordered list of includes — file paths (str) or inline data blocks (dict).
     # Inline blocks may contain ``variables``, ``node_compose``, ``node_compose_gen``

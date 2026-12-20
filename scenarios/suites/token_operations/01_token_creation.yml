@@ -7,44 +7,49 @@ tags: [token, creation]
 
 includes:
   - common/set_net_default.yml
+  - common/set_root_cert.yml
+
+defaults:
+  node: "{{first_root}}"
 
 test:
   - group: Test 1 - Simple token
     defaults:
       node: "{{first_root}}"
-      cli:
-        decimals: "18"
-        signs_total: "1"
-        signs_emission: "1"
     steps:
-      - cli: "token_decl -token TEST1 -total_supply 1000000"
-        save: test1_hash
+      - cli: "token_decl -token TEST1 -total_supply 1000000 -decimals 18 -signs_total 2 -signs_emission 2 -certs {{root_certs}} -chain zerochain"
+        save_hash: test1_hash
         expect: success
-        wait: 3s
-      
-      - cli: "token info -token TEST1"
+
+      - wait_for_datum: "{{test1_hash}}"
+        node: "{{first_root}}"
+        chain: zerochain
+        timeout_total: 120
+
+      - cli: "token info -name TEST1 -net {{network_name}}"
         contains: "TEST1"
-  
+
   - group: Test 2 - Token with flags
     defaults:
       node: "{{first_root}}"
-      cli:
-        decimals: "18"
-        signs_total: "1"
     steps:
-      - cli: "token_decl -token TEST2 -total_supply 5000000 -flags ALL_SENDER_ALLOWED,ALL_RECEIVER_ALLOWED"
-        save: test2_hash
+      - cli: "token_decl -token TEST2 -total_supply 5000000 -decimals 18 -signs_total 2 -signs_emission 2 -flags ALL_SENDER_ALLOWED,ALL_RECEIVER_ALLOWED -certs {{root_certs}} -chain zerochain"
+        save_hash: test2_hash
         expect: success
-        wait: 3s
-      
-      - cli: "token info -token TEST2"
+
+      - wait_for_datum: "{{test2_hash}}"
+        node: "{{first_root}}"
+        chain: zerochain
+        timeout_total: 120
+
+      - cli: "token info -name TEST2 -net {{network_name}}"
         contains: "TEST2"
 
 check:
-  - cli: "token list"
+  - cli: "token info -name TEST1 -net {{network_name}}"
     node: "{{first_root}}"
     contains: "TEST1"
-  
-  - cli: "token list"
+
+  - cli: "token info -name TEST2 -net {{network_name}}"
     node: "{{first_root}}"
     contains: "TEST2"

@@ -457,7 +457,7 @@ def _provision_node_compose(network_mgr, node_compose, base_path, config_loader,
                             import configparser
                             _p = configparser.ConfigParser()
                             _p.read(str(main_cfg_path))
-                            for _sect in ('esbocs', 'dag', 'general'):
+                            for _sect in ('chipchain', 'dag', 'general'):
                                 fee_addr = _p.get(_sect, 'fee_addr', fallback=None)
                                 if fee_addr:
                                     break
@@ -599,8 +599,28 @@ def regenerate_node_certs(cache_dir: Path, nodes: dict, base_path: Path,
         Dict mapping service_name → node address string.
     """
     from ..certs.generator import CertGenerator
+    from ..config.manager import get_config_loader
 
-    cert_gen = CertGenerator(base_path)
+    config_loader = get_config_loader()
+    paths_config = config_loader.get_paths_config()
+    cache_dir_relative = paths_config.get('cache_dir', 'cache')
+    certs_dir = (base_path / cache_dir_relative).resolve() / "certs"
+    raw_branch = (paths_config.get("sdk_git_branch") or "").strip()
+    if raw_branch and raw_branch.lower() != "auto":
+        sdk_branch = raw_branch
+    else:
+        stage_config = config_loader.load_stage_config()
+        build_cfg = stage_config.get("build") or {}
+        version_dir = build_cfg.get("genesis_version") or build_cfg.get("cellframe_version") or "v6.0"
+        version_str = str(version_dir)
+        sdk_branch = version_str if version_str.startswith("release-") else f"release-{version_str.lstrip('v')}"
+
+    cert_gen = CertGenerator(
+        base_path,
+        certs_dir=certs_dir,
+        dap_sdk_branch=sdk_branch,
+        paths_config=paths_config,
+    )
     addr_map: dict = {}
 
     for node_id, svc_name in nodes.items():
@@ -877,6 +897,7 @@ def _discover_suites(test_dirs, filter_pattern=None):
     Returns a list of dicts with keys:
       suite_key, suite_path, descriptor, scenarios, test_type
     """
+    import yaml
     from ..scenarios.schema import SuiteDescriptor
 
     all_suites = []
@@ -896,6 +917,18 @@ def _discover_suites(test_dirs, filter_pattern=None):
         if test_path.is_dir() and external_suite.exists():
             suites["."] = {"descriptor": external_suite, "scenarios": [], "path": test_path}
 
+        # Pre-register every suite.yml descriptor found anywhere under
+        # test_path *before* grouping scenario files. Directory-walk order
+        # from glob() is not guaranteed, so if a numbered scenario file
+        # (e.g. 001_foo.yml) happened to be processed before its sibling
+        # suite.yml in the loop below, it would be misclassified as
+        # "standalone" simply because the suite wasn't registered yet.
+        for yml_file in yml_files:
+            if yml_file.stem == "suite":
+                suite_key = str(yml_file.parent.relative_to(test_path))
+                if suite_key not in suites:
+                    suites[suite_key] = {"descriptor": yml_file, "scenarios": [], "path": yml_file.parent}
+
         for yml_file in yml_files:
             parent_dir = yml_file.parent
             file_stem = yml_file.stem
@@ -908,9 +941,6 @@ def _discover_suites(test_dirs, filter_pattern=None):
                 continue
 
             if file_stem == "suite":
-                suite_key = str(parent_dir.relative_to(test_path))
-                if suite_key not in suites:
-                    suites[suite_key] = {"descriptor": yml_file, "scenarios": [], "path": parent_dir}
                 continue
 
             suite_found = False
@@ -937,6 +967,23 @@ def _discover_suites(test_dirs, filter_pattern=None):
 
         for suite_key, info in suites.items():
             scenarios = info["scenarios"]
+
+            # If the suite descriptor declares an explicit `scenarios:` list,
+            # restrict discovery to exactly those files. This prevents helper
+            # files placed in subdirectories (e.g. scenarios/common/*.yml for
+            # shared includes, scenarios/genesis/**/*.yml for custom
+            # phase1/phase2 genesis scenarios referenced by name) from being
+            # picked up by the recursive glob and misidentified as standalone
+            # test scenarios.
+            try:
+                descriptor_data = yaml.safe_load(info["descriptor"].read_text()) or {}
+            except Exception:
+                descriptor_data = {}
+            explicit_names = descriptor_data.get("scenarios")
+            if explicit_names:
+                allowed = {name for name in explicit_names} | {Path(name).stem for name in explicit_names}
+                scenarios = [f for f in scenarios if f.name in allowed or f.stem in allowed]
+
             if filter_pattern:
                 scenarios = [f for f in scenarios if filter_pattern.lower() in f.name.lower()]
                 if not scenarios:
@@ -1137,6 +1184,7 @@ def register_commands(app: typer.Typer, base_path: Path, get_config_path: Callab
         start_network: bool = typer.Option(True, "--start-network/--no-start-network", help="Start network before tests"),
         stop_after: bool = typer.Option(True, "--stop-after/--keep-running", help="Stop network after tests"),
         params: Optional[List[str]] = typer.Option(None, "--param", "-P", help="Pass KEY=VALUE params to scenarios (repeatable)"),
+        debug_build: bool = typer.Option(False, "--debug-build", help="Build debug node (no strip, with ASAN symbols, core dumps enabled)"),
     ):
         """🧪 Run YAML test scenarios from specified directories."""
         
@@ -1190,17 +1238,67 @@ def register_commands(app: typer.Typer, base_path: Path, get_config_path: Callab
         
         print_info(_("📁 Created run directory: run_{}/").format(run_id))
         
+        # Pre-discover suites to extract custom templates/genesis before network start
+        _pre_suites = _discover_suites(test_dirs, filter)
+        _first_suite_custom_templates = None
+        _first_suite_custom_genesis = None
+        _first_suite_custom_phase1 = None
+        _first_suite_custom_topology = None
+        _first_suite_custom_scenarios_dir = None
+        if _pre_suites:
+            _suite_info = _pre_suites[0]
+            _suite_desc = _suite_info.get("descriptor")
+            if _suite_desc:
+                try:
+                    _pre_parser = ScenarioParser(
+                        scenarios_root=_suite_desc.parent,
+                        common_root=base_path / "tests",
+                    )
+                    _pre_spec = _pre_parser.load_scenario(str(_suite_desc.relative_to(_suite_desc.parent)))
+                    if hasattr(_pre_spec, 'custom_templates_dir') and _pre_spec.custom_templates_dir:
+                        _tpl_path = _suite_desc.parent / _pre_spec.custom_templates_dir
+                        if _tpl_path.is_dir():
+                            _first_suite_custom_templates = _tpl_path.resolve()
+                    if hasattr(_pre_spec, 'custom_topology_dir') and _pre_spec.custom_topology_dir:
+                        _topo_path = _suite_desc.parent / _pre_spec.custom_topology_dir
+                        if _topo_path.is_dir():
+                            _first_suite_custom_topology = _topo_path.resolve()
+                    if hasattr(_pre_spec, 'custom_genesis_scenario') and _pre_spec.custom_genesis_scenario:
+                        _first_suite_custom_genesis = _pre_spec.custom_genesis_scenario
+                    if hasattr(_pre_spec, 'custom_phase1_scenario') and _pre_spec.custom_phase1_scenario:
+                        _first_suite_custom_phase1 = _pre_spec.custom_phase1_scenario
+                    # Custom scenarios directory
+                    _scenarios_path = _suite_desc.parent / "scenarios"
+                    if _scenarios_path.is_dir():
+                        _first_suite_custom_scenarios_dir = _scenarios_path.resolve()
+                    if _first_suite_custom_templates:
+                        print_info(_("   Custom templates: {}").format(_first_suite_custom_templates))
+                    if _first_suite_custom_genesis:
+                        print_info(_("   Custom genesis: {}").format(_first_suite_custom_genesis))
+                    if _first_suite_custom_scenarios_dir:
+                        print_info(_("   Custom scenarios: {}").format(_first_suite_custom_scenarios_dir))
+                except Exception as e:
+                    print_warning(_("Failed to pre-parse suite descriptor: {}").format(e))
+        
         # Start network if requested
         network_mgr = None
         if start_network:
             print_info(_("\n🚀 Starting test network..."))
             config_path = get_config_path()
-            network_mgr = NetworkManager(base_path, topology_name="default", config_path=config_path)
+            # Apply custom topology BEFORE NetworkManager creation (topology loads in constructor)
+            if _first_suite_custom_topology:
+                config_loader._custom_topologies_dir = _first_suite_custom_topology
+                print_info(_("   Custom topology: {}").format(_first_suite_custom_topology))
+            network_mgr = NetworkManager(base_path, topology_name="default", config_path=config_path,
+                                         suite_custom_templates_dir=_first_suite_custom_templates,
+                                         suite_custom_genesis_scenario=_first_suite_custom_genesis,
+                                         suite_custom_phase1_scenario=_first_suite_custom_phase1,
+                                         suite_custom_scenarios_dir=_first_suite_custom_scenarios_dir)
             # Pass keep_running flag to prevent network shutdown on errors
             network_mgr.keep_running = not stop_after
             
             async def _start_network():
-                await network_mgr.start(rebuild=False, wait_ready=True)
+                await network_mgr.start(rebuild=False, wait_ready=True, debug_build=debug_build)
             
             try:
                 asyncio.run(_start_network())
@@ -1340,6 +1438,23 @@ def register_commands(app: typer.Typer, base_path: Path, get_config_path: Callab
                         'path': test_path,
                     }
 
+                # Pre-register every suite.yml descriptor found anywhere under
+                # test_path *before* grouping scenario files. Directory-walk
+                # order from glob() is not guaranteed, so if a numbered
+                # scenario file (e.g. 001_foo.yml) happened to be processed
+                # before its sibling suite.yml in the loop below, it would be
+                # misclassified as "standalone" simply because the suite
+                # wasn't registered yet.
+                for yml_file in yml_files:
+                    if yml_file.stem == 'suite':
+                        suite_key = str(yml_file.parent.relative_to(test_path))
+                        if suite_key not in suites:
+                            suites[suite_key] = {
+                                'descriptor': yml_file,
+                                'scenarios': [],
+                                'path': yml_file.parent
+                            }
+
                 for yml_file in yml_files:
                     parent_dir = yml_file.parent
                     file_stem = yml_file.stem
@@ -1356,15 +1471,9 @@ def register_commands(app: typer.Typer, base_path: Path, get_config_path: Callab
                             }
                         continue
                     
-                    # Pattern B: Internal descriptor (dir/suite.yml)
+                    # Pattern B: Internal descriptor (dir/suite.yml) — already
+                    # pre-registered above; just skip it here.
                     if file_stem == 'suite':
-                        suite_key = str(parent_dir.relative_to(test_path))
-                        if suite_key not in suites:
-                            suites[suite_key] = {
-                                'descriptor': yml_file,
-                                'scenarios': [],
-                                'path': parent_dir
-                            }
                         continue
                     
                     # Check if this scenario belongs to a suite
@@ -1445,7 +1554,20 @@ def register_commands(app: typer.Typer, base_path: Path, get_config_path: Callab
                         suite_name = suite_path.name
                         suite_description = None
                         print_warning(_("Failed to parse suite descriptor {}: {}").format(suite_descriptor.name, e))
-                    
+
+                    # If the suite descriptor declares an explicit `scenarios:`
+                    # list, restrict to exactly those files. This prevents
+                    # helper files placed in subdirectories (e.g.
+                    # scenarios/common/*.yml for shared includes,
+                    # scenarios/genesis/**/*.yml for custom phase1/phase2
+                    # genesis scenarios referenced by name) from being picked
+                    # up by the recursive glob and misidentified as
+                    # standalone test scenarios.
+                    if isinstance(suite_spec, SuiteDescriptor) and suite_spec.scenarios:
+                        allowed = {name for name in suite_spec.scenarios} | \
+                                  {Path(name).stem for name in suite_spec.scenarios}
+                        suite_scenarios = [f for f in suite_scenarios if f.name in allowed or f.stem in allowed]
+
                     # Create suite-specific directory
                     test_type = test_path.name
                     suite_relative_path = Path(test_type) / suite_path.name
@@ -1775,7 +1897,7 @@ def register_commands(app: typer.Typer, base_path: Path, get_config_path: Callab
                                 suite_includes=suite_spec.includes or [],
                                 suite_setup=suite_spec.setup.model_dump() if suite_spec.setup else None,
                                 suite_name=suite_name,
-                                base_dir=suite_path
+                                base_dir=suite_descriptor.parent
                             )
                             
                             executor = ScenarioExecutor(
@@ -1809,7 +1931,7 @@ def register_commands(app: typer.Typer, base_path: Path, get_config_path: Callab
                             print_error(_("❌ Skipping all scenarios in suite: {}").format(suite_name))
                             if network_mgr:
                                 try:
-                                    _client = docker.from_env()
+                                    _client = docker.from_env(timeout=30)
                                     _containers = _client.containers.list(
                                         all=True,
                                         filters={"label": f"com.docker.compose.project={get_project_name()}"}
@@ -2111,7 +2233,7 @@ def register_commands(app: typer.Typer, base_path: Path, get_config_path: Callab
                     if network_mgr:
                         print_info(_("\n📦 Collecting suite artifacts for {}...").format(suite_relative_path))
                         try:
-                            client = docker.from_env()
+                            client = docker.from_env(timeout=30)
                             project_name = get_project_name()
                             
                             containers = client.containers.list(

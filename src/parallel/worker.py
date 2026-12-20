@@ -17,6 +17,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from src.utils.project import set_project_name, find_common_root
+from src.utils.logger import get_logger
+
+logger = get_logger(__name__)
 
 
 @dataclass
@@ -196,6 +199,30 @@ def _run_suite_sync(
     suite_spec = parser.load_scenario(str(suite_desc_rel))
     suite_name = suite_spec.name if hasattr(suite_spec, "name") else task.suite_dir.name
 
+    # Check suite descriptor for custom_templates_dir (overrides paths config)
+    if hasattr(suite_spec, 'custom_templates_dir') and suite_spec.custom_templates_dir:
+        suite_relative = task.descriptor_path.parent / suite_spec.custom_templates_dir
+        if suite_relative.is_dir():
+            custom_templates_dirs.insert(0, suite_relative.resolve())
+            # Also set on NetworkManager for config generation
+            network_mgr._suite_custom_templates_dir = suite_relative.resolve()
+            network_mgr.config_generator.custom_templates_dir = suite_relative.resolve()
+            logger.info("suite_custom_templates_dir", path=str(suite_relative))
+
+    # Check suite descriptor for custom genesis scenarios
+    if hasattr(suite_spec, 'custom_genesis_scenario') and suite_spec.custom_genesis_scenario:
+        network_mgr._suite_custom_genesis_scenario = suite_spec.custom_genesis_scenario
+        logger.info("suite_custom_genesis_scenario", scenario=suite_spec.custom_genesis_scenario)
+    if hasattr(suite_spec, 'custom_phase1_scenario') and suite_spec.custom_phase1_scenario:
+        network_mgr._suite_custom_phase1_scenario = suite_spec.custom_phase1_scenario
+        logger.info("suite_custom_phase1_scenario", scenario=suite_spec.custom_phase1_scenario)
+    
+    # Set custom scenarios directory (suite dir / scenarios)
+    suite_scenarios_dir = task.descriptor_path.parent / "scenarios"
+    if suite_scenarios_dir.is_dir():
+        network_mgr._suite_custom_scenarios_dir = suite_scenarios_dir.resolve()
+        logger.info("suite_custom_scenarios_dir", path=str(suite_scenarios_dir.resolve()))
+
     async def _start():
         await network_mgr.start(rebuild=False, wait_ready=True)
 
@@ -228,7 +255,7 @@ def _run_suite_sync(
             suite_includes=suite_spec.includes or [],
             suite_setup=suite_spec.setup.model_dump() if suite_spec.setup else None,
             suite_name=suite_name,
-            base_dir=task.suite_dir,
+            base_dir=task.descriptor_path.parent,
         )
         executor = ScenarioExecutor(
             node_cli_path="cellframe-node-cli",
@@ -259,14 +286,44 @@ def _run_suite_sync(
         setup_ctx = asyncio.run(_run_setup())
         suite_setup_variables = dict(setup_ctx.variables)
 
-    # Run scenarios
+    # Run scenarios (respect suite.yml ordering)
     scenario_parser = ScenarioParser(
         scenarios_root=task.suite_dir,
         common_root=common_root,
         fallback_common_root=fallback_common,
     )
 
-    for scenario_file in task.scenario_files:
+    scenario_files = list(task.scenario_files)
+    if isinstance(suite_spec, SuiteDescriptor) and suite_spec.scenarios:
+        from pathlib import Path as _Path
+        order_map = {}
+        for idx, name in enumerate(suite_spec.scenarios):
+            order_map[name] = idx
+            order_map[_Path(name).stem] = idx
+
+        def _scenario_order_key(path: _Path) -> int:
+            if path.name in order_map:
+                return order_map[path.name]
+            if path.stem in order_map:
+                return order_map[path.stem]
+            return len(suite_spec.scenarios)
+
+        scenario_files = sorted(scenario_files, key=_scenario_order_key)
+
+    restore_snapshot_name = "clean_state"
+    if isinstance(suite_spec, SuiteDescriptor) and suite_spec.restore_snapshot:
+        restore_snapshot_name = suite_spec.restore_snapshot.replace("{{topology_name}}", topology_name)
+
+    for scenario_idx, scenario_file in enumerate(scenario_files):
+        if scenario_idx > 0:
+            network_mgr.nodes.clear()
+            network_mgr.generate_node_configs()
+
+            async def _restore_between_scenarios():
+                await network_mgr.restore_clean_state(name=restore_snapshot_name)
+
+            asyncio.run(_restore_between_scenarios())
+            suite_setup_variables = {}
         result.total += 1
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         scenario_log = suite_dir / "scenario-logs" / f"scenario_{scenario_file.stem}_{timestamp}.log"
@@ -375,10 +432,10 @@ def _run_suite_sync(
 
 
 def _cleanup_shard(shard, base_path: Path) -> None:
-    """Best-effort cleanup of shard Docker resources."""
+    """Best-effort cleanup of shard Docker resources and disk data."""
     try:
         import docker
-        client = docker.from_env()
+        client = docker.from_env(timeout=30)
         containers = client.containers.list(
             all=True,
             filters={"label": f"com.docker.compose.project={shard.project_name}"},
@@ -394,6 +451,28 @@ def _cleanup_shard(shard, base_path: Path) -> None:
                 net.remove()
             except Exception:
                 pass
+    except Exception:
+        pass
+
+    shard_cache = (base_path / shard.cache_dir).resolve()
+    if shard_cache.exists():
+        _remove_shard_data(shard_cache)
+
+
+def _remove_shard_data(shard_cache: Path) -> None:
+    """Remove shard cache data, using Docker for root-owned files if needed."""
+    import shutil
+    try:
+        shutil.rmtree(shard_cache)
+    except PermissionError:
+        import subprocess
+        subprocess.run(
+            ["docker", "run", "--rm",
+             "-v", f"{shard_cache.parent}:/cleanup",
+             "alpine", "sh", "-c",
+             f"rm -rf /cleanup/{shard_cache.name}"],
+            timeout=30, capture_output=True,
+        )
     except Exception:
         pass
 

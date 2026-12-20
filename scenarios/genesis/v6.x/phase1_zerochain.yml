@@ -9,7 +9,10 @@ network:
   name: "{{network_name}}"
 
 setup:
-  # Start all nodes dynamically based on topology
+  # Start ALL nodes simultaneously.
+  # dap_chain_net_load_all() is called before dap_chain_net_try_online_all()
+  # in cellframe-node.c, so nodes_cluster is always initialized before
+  # any node attempts the online transition — no more segfault.
   - docker_op: start
     services: "{{all_nodes}}"
     detach: true
@@ -232,21 +235,33 @@ test:
         save_to: "_node_list_{{_verify_node_idx}}"
       - print: "Node list on {{_verify_node}} verified"
 
-  # Enable seed_mode on seed nodes for DAG event acceptance
+  # Set auth_certs_number_verify=1 on all nodes so single-signer genesis events
+  # (created by seed node during DAG-PoA phase) pass verification on sync targets.
+  - config: "{{network_name}}/zerochain"
+    nodes: "{{_active_nodes}}"
+    set:
+      auth_certs_number_verify: "1"
+  
+  - docker_op: restart
+    services: "{{_active_nodes}}"
+  
+  # GDB now populated — balancer will return nodes — wait for online
+  - wait_network: online
+    nodes: "{{_active_nodes}}"
+    timeout: 120
+  
+  # Enable seed_mode on seed_nodes via CLI (v6.0: seed_mode is CLI-only, not config)
   - group: Enable seed_mode on seed nodes
     steps:
       - for: _seed_node
         in: "{{seed_nodes}}"
         steps:
-          - cli: "chain seed -chain zerochain on"
+          - cli: "chain seed -net {{network_name}} -chain zerochain on"
             node: "{{_seed_node}}"
-            save_to: _seed_mode_result
-          - print: "seed_mode on {{_seed_node}}: {{_seed_mode_result}}"
-
-  # GDB now populated — balancer will return nodes — wait for online
-  - wait_network: online
-    nodes: "{{_active_nodes}}"
-    timeout: 120
+          - cli: "chain seed -net {{network_name}} -chain main on"
+            node: "{{_seed_node}}"
+  
+  - print: "seed_mode enabled via CLI on seed nodes, auth_certs_number_verify=1 on all active nodes"
 
   # Create wallets dynamically for all nodes
   - group: Create wallets
@@ -332,6 +347,18 @@ test:
         save_to: _mempool_proc_result
       - print: "Mempool proc_all result: {{_mempool_proc_result}}"
 
+      # v6.0: proc_all processes datum but does NOT auto-create DAG events
+      # Need explicit dag round complete on each seed node
+      - group: Complete DAG round for token declaration
+        steps:
+          - for: _seed_node
+            in: "{{seed_nodes}}"
+            steps:
+              - cli: "dag round complete -net {{network_name}} -chain zerochain"
+                node: "{{_seed_node}}"
+                save_to: _round_token_result
+              - print: "Token DAG round on {{_seed_node}}: {{_round_token_result}}"
+      
       - wait: chain_data_propagation
         nodes: "{{root_nodes}}"
         chain: zerochain
@@ -340,35 +367,85 @@ test:
       - print: "✓ Token declaration event propagated to all root nodes"
 
       - cli: "token list"
-        contains: "tokens: 1"
+        contains: "token_name: TCELL"
+
+      # Emission must be processed while seed_mode is still enabled
+      - set: all_root_certs
+        value: "','.join([f'{network_name}.root.pvt.{i}' for i in range(root_count)])"
+        eval: true
+      
+      - cli: "token_emit -no_base_tx -emission_value 10.0e+54 -addr {{fee_addr}} -certs {{all_root_certs}} -chain zerochain -token {{native_ticker}}"
+        save_hash: emission_datum_hash
+        save_to: _emission_result
+      - print: "Emission result: {{_emission_result}}"
+      
+      - set: emission_hash
+        value: "emission_datum_hash"
+        eval: true
+
+      # Process the emission using mempool proc_all (proc -datum is deprecated in v6.x)
+      - cli: "mempool list"
+        save_to: _mempool_before_emission_proc
+      - print: "Mempool before emission processing: {{_mempool_before_emission_proc}}"
+      
+      - cli: "mempool proc_all"
+        save_to: _emission_mempool_result
+      - print: "Emission mempool proc_all result: {{_emission_mempool_result}}"
+      
+      # v6.0: explicit dag round complete required after proc_all
+      - group: Complete DAG round for emission
+        steps:
+          - for: _seed_node
+            in: "{{seed_nodes}}"
+            steps:
+              - cli: "dag round complete -net {{network_name}} -chain zerochain"
+                node: "{{_seed_node}}"
+                save_to: _round_emission_result
+              - print: "Emission DAG round on {{_seed_node}}: {{_round_emission_result}}"
+      
+      - cli: "dag event list"
+        save_to: _dag_after_proc
+      - print: "DAG events after emission proc: {{_dag_after_proc}}"
+
+      - wait: chain_data_propagation
+        nodes: "{{root_nodes}}"
+        chain: zerochain
+        timeout: 120
+
+      - print: "✓ Emission event propagated to all root nodes"
+
+      - cli: "ledger list coins"
+        contains: "{{native_ticker}}"
       
       - cli: "global_db flush"
       
       - cli: "dag event list"
         save_to: _dag_events
       
-      - print: "DAG events after round complete: {{_dag_events}}"
+      - print: "DAG events after genesis complete: {{_dag_events}}"
       
       - set: _genesis_found_node
         value: ""
       - set: genesis_event_hash
         value: ""
         
+      # Find the FIRST event (genesis) not the last - genesis is event_num: 1
       - for: _hash_node
         in: "{{root_nodes}}"
         steps:
-          - cli: "dag event last -chain zerochain"
+          - cli: "dag event list -chain zerochain"
             node: "{{_hash_node}}"
-            save_to: _event_last_output
+            save_to: _event_list_output
           - set: _has_event
-            value: "'0x' in _event_last_output and 'empty' not in _event_last_output"
+            value: "'event_num: 1' in _event_list_output"
             eval: true
-          - print: "Node {{_hash_node}} event last: has_event={{_has_event}}"
+          - print: "Node {{_hash_node}} event list: has_genesis={{_has_event}}"
           - set: _should_extract
             value: "_has_event and not genesis_event_hash"
             eval: true
+          # Extract hash of event_num: 1 (the first/genesis event)
           - set: genesis_event_hash
-            value: "(_event_last_output.split('last_event_hash:')[1].split()[0].strip() if 'last_event_hash:' in _event_last_output else _event_last_output.split('Last event hash:')[1].split()[0].strip() if 'Last event hash:' in _event_last_output else '') if _should_extract else genesis_event_hash"
+            value: "(_event_list_output.split('event_num: 1')[1].split('event_hash:')[1].split()[0].strip() if 'event_num: 1' in _event_list_output and _should_extract else genesis_event_hash)"
             eval: true
           - set: _genesis_found_node
             value: "_hash_node if _should_extract else _genesis_found_node"
@@ -383,14 +460,18 @@ test:
       static_genesis_event: "{{genesis_event_hash}}"
       is_static_genesis_event: "true"
   
-  # Disable seed_mode on seed nodes via CLI
+  # Disable seed_mode on seed nodes via CLI (v6.0: CLI-only)
   - group: Disable seed_mode on seed nodes
     steps:
       - for: _seed_node
         in: "{{seed_nodes}}"
         steps:
-          - cli: "chain seed -chain zerochain off"
+          - cli: "chain seed -net {{network_name}} -chain zerochain off"
             node: "{{_seed_node}}"
+          - cli: "chain seed -net {{network_name}} -chain main off"
+            node: "{{_seed_node}}"
+  
+  # Keep auth_certs_number_verify=1 — genesis seed events carry a single cert signature.
   
   - group: Create stake orders for validators
     steps:
@@ -419,48 +500,21 @@ test:
     node: "{{first_root}}"
     timeout: 120
   
-  # Token Emission
-  - set: all_root_certs
-    value: "','.join([f'{network_name}.root.pvt.{i}' for i in range(root_count)])"
-    eval: true
-  
-  - group: Token Emission (Manual Round Consensus)
+  # Final verification - emission was processed during genesis seeding
+  - group: Verify Genesis State After Restart
     defaults:
       node: "{{first_root}}"
       cli:
         chain: "zerochain"
-        token: "{{native_ticker}}"
     steps:
-      - cli: "token_emit -no_base_tx -emission_value 10.0e+54 -addr {{fee_addr}} -certs {{all_root_certs}}"
-        save_hash: emission_datum_hash
+      - cli: "dag event list"
+        save_to: _dag_events_after_restart
+        contains: "#: 2"
+      - print: "DAG events after restart: {{_dag_events_after_restart}}"
       
-      - set: emission_hash
-        value: "emission_datum_hash"
-        eval: true
-      
-      # 6.x: mempool proc_all replaces deprecated mempool proc -datum
-      - cli: "mempool proc_all"
-        save_to: _emission_mempool_result
-      - print: "Emission mempool proc_all result: {{_emission_mempool_result}}"
-
-      - for: _sync_node
-        in: "{{root_nodes}}"
-        steps:
-          - wait: cli
-            cmd: "dag event list -chain zerochain"
-            node: "{{_sync_node}}"
-            contains: "#: 2"
-            timeout: 120
-            interval: 3
-
-      - print: "✓ Emission event propagated to all root nodes"
-
-      - cli: "dag event list -chain zerochain"
-        save_to: _dag_events_after_emission
-      - print: "DAG events after emission: {{_dag_events_after_emission}}"
-      
-      - cli: "ledger list coins"
+      - cli: "ledger list coins -net {{network_name}}"
         contains: "{{native_ticker}}"
+      - print: "✓ Ledger coins verified"
 
   # Final verification on all root nodes
   - for: _verify_node

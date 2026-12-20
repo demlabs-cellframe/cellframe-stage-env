@@ -18,7 +18,7 @@ setup:
     wait: 2s
 
 test:
-  - cli: wallet info -w test_wallet
+  - cli: wallet info -w test_wallet -net {{network_name}}
     save: wallet_info
   
   - cli: wallet list

@@ -22,20 +22,22 @@ setup:
     nodes: "{{_active_nodes}}"
     timeout: 120
 
-  # Enable seed_mode on active nodes via CLI (no restart needed)
+  # Enable seed_mode on active nodes via CLI (v6.0: CLI-only)
   - group: Enable seed_mode on active nodes
     steps:
-      - for: _seed_node
+      - for: _active_node
         in: "{{_active_nodes}}"
         steps:
-          - cli: "chain seed -chain main on"
-            node: "{{_seed_node}}"
-          - cli: "chain seed -chain zerochain on"
-            node: "{{_seed_node}}"
+          - cli: "chain seed -net {{network_name}} -chain main on"
+            node: "{{_active_node}}"
+          - cli: "chain seed -net {{network_name}} -chain zerochain on"
+            node: "{{_active_node}}"
+      
+      - print: "seed_mode enabled on active nodes via CLI"
 
   - wait: global_db_sync
     node: "{{first_root}}"
-    timeout: 120
+    timeout: 300
   
   # Get fee_addr from first root wallet
   # This wallet was created in phase1 and exists in the snapshot
@@ -72,11 +74,11 @@ test:
 
       - wait: network_sync
         nodes: "{{_active_nodes}}"
-        timeout: 120
+        timeout: 300
 
       - wait: global_db_sync
         nodes: "{{_active_nodes}}"
-        timeout: 120
+        timeout: 300
 
       # Debug: Check zerochain events on master after sync
       - cli: "dag event list -chain zerochain"
@@ -95,13 +97,16 @@ test:
   - group: Force chain sync if needed
     description: Ensure chains are synced from root to master
     steps:
-      # Force sync on master node to get latest data from root
+      # Force sync on both root and master to push/pull chain data
+      - cli: "net go sync"
+        node: "{{first_root}}"
+
       - cli: "net go sync"
         node: "{{first_master}}"
       
       - wait: global_db_sync
         nodes: "{{_active_nodes}}"
-        timeout: 120
+        timeout: 300
 
       # Verify emission is now in ledger on master
       - cli: "ledger list coins"
@@ -122,9 +127,21 @@ test:
       
       - cli: "mempool proc_all"
 
-      - wait: global_db_sync
-        nodes: "{{_active_nodes}}"
+      # Trigger sync on both sides so the mempool datum propagates via GDB cluster
+      - cli: "net go sync"
+        node: "{{first_root}}"
+
+      - cli: "net go sync"
+        node: "{{first_master}}"
+
+      # Poll master's mempool until the genesis TX actually arrives.
+      # global_db_sync only checks node-list; mempool is a separate GDB cluster.
+      - wait: cli
+        cmd: "mempool list -chain main"
+        node: "{{first_master}}"
+        contains: "datum"
         timeout: 120
+        interval: 5
 
       # Debug: Show mempool status on master
       - cli: "mempool list -chain main"
@@ -143,12 +160,12 @@ test:
       #   3. Sync genesis block to all nodes via Global DB
       # - ROOT node has seed_mode enabled via CLI, so it will ACCEPT genesis block when synced
       
-      # Wait for ESBocs consensus to create genesis block
+      # Wait for ESBocs consensus to create genesis block (300s for debug/ASAN builds)
       - wait: block_created
         node: "{{first_master}}"
         chain: "main"
         min_blocks: 1
-        timeout: 180
+        timeout: 300
 
       # Check if genesis block was created
       - cli: "block list"
@@ -170,27 +187,29 @@ test:
       static_genesis_block: "{{genesis_block_hash}}"
       is_static_genesis_block: "true"
   
-  # Disable seed_mode on all active nodes via CLI
+  # Disable seed_mode on all active nodes via CLI (v6.0: CLI-only)
   - group: Disable seed_mode on active nodes
     steps:
-      - for: _seed_node
+      - for: _active_node
         in: "{{_active_nodes}}"
         steps:
-          - cli: "chain seed -chain main off"
-            node: "{{_seed_node}}"
-          - cli: "chain seed -chain zerochain off"
-            node: "{{_seed_node}}"
+          - cli: "chain seed -net {{network_name}} -chain main off"
+            node: "{{_active_node}}"
+          - cli: "chain seed -net {{network_name}} -chain zerochain off"
+            node: "{{_active_node}}"
+      
+      - print: "seed_mode disabled on active nodes via CLI"
 
   - docker_op: restart
     services: "{{all_nodes}}"
 
   - wait_network: online
     nodes: "{{_active_nodes}}"
-    timeout: 120
+    timeout: 300
 
   - wait: global_db_sync
     node: "{{first_root}}"
-    timeout: 120
+    timeout: 300
   
   # Configure fee_addr in main.cfg 
   # SDK will automatically load it from config on node startup

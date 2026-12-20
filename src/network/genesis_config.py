@@ -22,18 +22,42 @@ logger = get_logger(__name__)
 class GenesisConfigManager(BaseGenesisManager):
     """
     Manages genesis-related configuration updates.
-    
+
     Responsibilities:
     - Retrieve genesis hashes from running nodes
     - Update static_genesis_* parameters in chain configs
     - Update fee_addr in mainchain config
     - Manage seed_mode configuration
-    
+
     Inherits from BaseGenesisManager:
     - _exec_cli(): CLI command execution
     - _read_node_addr_from_cli(): Node address retrieval
     """
-    
+
+    @staticmethod
+    def _get_consensus_section(config) -> str:
+        """
+        Derive consensus section name from a parsed config (dict or ConfigParser).
+
+        The SDK reads the 'consensus' key in the [chain] section to determine
+        which consensus module to load, and then that module reads its own
+        INI section by name (e.g. consensus=chipchain -> [chipchain]).
+
+        This helper reads config['chain']['consensus'] and returns it as the
+        section name.  Falls back to 'chipchain' when the key is missing.
+        """
+        if isinstance(config, dict):
+            chain_section = config.get('chain', {})
+            consensus_type = chain_section.get('consensus', 'chipchain') if isinstance(chain_section, dict) else 'chipchain'
+        else:
+            # ConfigParser — use safe fallback (no dict default to avoid
+            # Python 3.13 optionxform bug on dict fallback objects)
+            consensus_type = config.get('chain', 'consensus', fallback='chipchain') if config.has_section('chain') else 'chipchain'
+        # 'pos' is a legacy alias for the old ESBocs consensus
+        if consensus_type == 'pos':
+            consensus_type = 'esbocs'
+        return consensus_type
+
     async def get_genesis_event_hash(self, chain_name: str) -> Optional[str]:
         """
         Get genesis event hash from DAG chain.
@@ -176,8 +200,10 @@ class GenesisConfigManager(BaseGenesisManager):
             genesis_hash: Genesis block/event hash (0x...)
             node_configs: List of all node configurations
         """
-        # Detect chain type
-        is_dag = chain_name.lower() in ["zerochain", "zero", "0"]
+        # Detect chain type from consensus= in chain config (chipchain zerochain → blocks)
+        from ..utils.chain_type import chain_uses_dag, read_chain_consensus_from_host
+        consensus = read_chain_consensus_from_host(chain_name, network=self.network_name)
+        is_dag = chain_uses_dag(chain_name, consensus)
         # SDK reads: [dag] static_genesis_event (NOT static_genesis_event_hash!)
         # SDK reads: [blocks] static_genesis_block
         param_name = "static_genesis_event" if is_dag else "static_genesis_block"
@@ -365,28 +391,45 @@ class GenesisConfigManager(BaseGenesisManager):
         
         # Regenerate config from Jinja2 template with updated context
         from jinja2 import Template
-        templates_dir = self.base_path / "config" / "templates"
-        template_path = None
-        for vdir in sorted(templates_dir.iterdir(), reverse=True):
-            candidate = vdir / "cellframe-node.cfg.j2"
-            if vdir.is_dir() and vdir.name.startswith("v") and candidate.exists():
-                template_path = candidate
-                break
+        from ..config.generator import ConfigGenerator
+        cg = ConfigGenerator(self.base_path, self.config_path)
+        if hasattr(self, 'custom_templates_dir') and self.custom_templates_dir:
+            cg.custom_templates_dir = self.custom_templates_dir
+        template_path = cg._resolve_template("cellframe-node.cfg.j2")
         if not template_path or not template_path.exists():
-            logger.error("cellframe_node_cfg_template_not_found", templates_dir=str(templates_dir))
+            logger.error("cellframe_node_cfg_template_not_found")
             return
         template_content = template_path.read_text()
         template = Template(template_content)
         
-        # Render with updated context
+        # Render with updated context.
+        # Pass consensus_section so the Jinja2 template renders the correct
+        # INI section (e.g. [chipchain] or [esbocs]) for collecting_level/fee_addr.
+        consensus_section = 'chipchain'  # safe default; override below if detectable
+        try:
+            # Attempt to read consensus from a chain config that already exists
+            from ..config.manager import get_config_loader
+            config_loader = get_config_loader()
+            paths_config = config_loader.get_paths_config()
+            if 'cache_dir' in paths_config:
+                cache_dir = (self.base_path / paths_config['cache_dir']).resolve()
+                main_cfg = cache_dir / "configs" / f"node{node_id}" / "network" / self.network_name / "main.cfg"
+                if main_cfg.exists():
+                    cfg = config_loader.load_config_file(main_cfg)
+                    consensus_section = self._get_consensus_section(cfg)
+        except Exception as exc:
+            logger.debug("consensus_section_detection_fell_back_to_default",
+                        error=str(exc))
+
         context = {
             'node_ip': node_ip,
-            'seed_mode': seed_mode
+            'seed_mode': seed_mode,
+            'consensus_section': consensus_section,
         }
         new_config_content = template.render(**context)
         node_config_file.write_text(new_config_content)
         
-        logger.debug("base_config_regenerated", node_id=node_id, seed_mode=seed_mode)
+        logger.debug("base_config_regenerated", node_id=node_id, seed_mode=seed_mode, consensus_section=consensus_section)
     
     def enable_seed_mode_in_configs(self, node_ids: List[int]) -> None:
         """
@@ -520,17 +563,18 @@ class GenesisConfigManager(BaseGenesisManager):
                         logger.info("preserving_main_genesis_hash_for_regeneration",
                                   hash=main_genesis_hash[:16])
                 # Fee address must be present
-                if 'esbocs' not in config:
+                consensus_section = self._get_consensus_section(config)
+                if consensus_section not in config:
                     raise RuntimeError(
-                        f"CRITICAL: [esbocs] section not found in main.cfg at {main_config_path}! "
-                        f"Cannot preserve fee_addr without [esbocs] section."
+                        f"CRITICAL: [{consensus_section}] section not found in main.cfg at {main_config_path}! "
+                        f"Cannot preserve fee_addr without [{consensus_section}] section."
                     )
-                if 'fee_addr' not in config['esbocs']:
+                if 'fee_addr' not in config[consensus_section]:
                     raise RuntimeError(
-                        f"CRITICAL: fee_addr not found in [esbocs] section at {main_config_path}! "
+                        f"CRITICAL: fee_addr not found in [{consensus_section}] section at {main_config_path}! "
                         f"Cannot preserve fee_addr without fee_addr parameter."
                     )
-                fee_addr = config['esbocs']['fee_addr'].strip()
+                fee_addr = config[consensus_section]['fee_addr'].strip()
                 if not fee_addr:
                     raise RuntimeError(
                         f"CRITICAL: fee_addr is empty in config at {main_config_path}! "
@@ -581,6 +625,9 @@ class GenesisConfigManager(BaseGenesisManager):
         
         # Initialize ConfigGenerator to access templates and paths
         config_generator = ConfigGenerator(self.base_path, self.config_path)
+        # Propagate custom templates dir if set
+        if hasattr(self, 'custom_templates_dir') and self.custom_templates_dir:
+            config_generator.custom_templates_dir = self.custom_templates_dir
         
         # CRITICAL: Read existing chain config parameters BEFORE regeneration
         # This ensures we preserve all parameters (auth_certs_number, root_nodes_addrs, etc.)
@@ -599,27 +646,43 @@ class GenesisConfigManager(BaseGenesisManager):
                 config_loader = get_config_loader()
                 existing_config = config_loader.load_config_file(zerochain_config_path)
                 
-                # Read zerochain parameters
-                if 'dag-poa' in existing_config:
-                    if 'auth_certs_number' not in existing_config['dag-poa']:
+                # Read zerochain parameters — dynamically detect consensus section
+                cs = self._get_consensus_section(existing_config)
+                if cs not in existing_config:
+                    raise RuntimeError(
+                        f"CRITICAL: [{cs}] section not found in zerochain config! "
+                        f"Cannot regenerate config without consensus parameters."
+                    )
+
+                if cs == 'dag_poa':
+                    # DAG-PoA specific parameters
+                    if 'auth_certs_number' not in existing_config[cs]:
                         raise RuntimeError(
-                            f"CRITICAL: auth_certs_number not found in [dag-poa] section! "
+                            f"CRITICAL: auth_certs_number not found in [{cs}] section! "
                             f"Cannot regenerate config without auth_certs_number parameter."
                         )
-                    if 'auth_certs_number_verify' not in existing_config['dag-poa']:
+                    if 'auth_certs_number_verify' not in existing_config[cs]:
                         raise RuntimeError(
-                            f"CRITICAL: auth_certs_number_verify not found in [dag-poa] section! "
+                            f"CRITICAL: auth_certs_number_verify not found in [{cs}] section! "
                             f"Cannot regenerate config without auth_certs_number_verify parameter."
                         )
-                    existing_zerochain_params['auth_certs_number'] = existing_config['dag-poa']['auth_certs_number'].strip()
-                    existing_zerochain_params['auth_certs_number_verify'] = existing_config['dag-poa']['auth_certs_number_verify'].strip()
+                    existing_zerochain_params['auth_certs_number'] = existing_config[cs]['auth_certs_number'].strip()
+                    existing_zerochain_params['auth_certs_number_verify'] = existing_config[cs]['auth_certs_number_verify'].strip()
+                elif cs == 'chipchain':
+                    # Chipchain specific parameters
+                    for key in ('min_validators_count', 'validators_addrs'):
+                        if key in existing_config[cs]:
+                            existing_zerochain_params[key] = existing_config[cs][key].strip()
                 else:
                     raise RuntimeError(
-                        f"CRITICAL: [dag-poa] section not found in zerochain config! "
-                        f"Cannot regenerate config without dag-poa parameters."
+                        f"CRITICAL: Unsupported consensus type '{cs}' for zerochain. "
+                        f"Only 'dag_poa' and 'chipchain' are supported."
                     )
                 
                 if 'chain' in existing_config:
+                    # Read consensus type for template rendering
+                    if 'consensus' in existing_config['chain']:
+                        existing_zerochain_params['consensus'] = existing_config['chain']['consensus'].strip()
                     if 'authorized_nodes_addrs' not in existing_config['chain']:
                         raise RuntimeError(
                             f"CRITICAL: authorized_nodes_addrs not found in [chain] section! "
@@ -641,29 +704,30 @@ class GenesisConfigManager(BaseGenesisManager):
                 existing_config = config_loader.load_config_file(main_config_path)
                 
                 # Read main chain parameters
-                if 'esbocs' not in existing_config:
+                cs = self._get_consensus_section(existing_config)
+                if cs not in existing_config:
                     raise RuntimeError(
-                        f"CRITICAL: [esbocs] section not found in main config! "
-                        f"Cannot regenerate config without esbocs parameters."
+                        f"CRITICAL: [{cs}] section not found in main config! "
+                        f"Cannot regenerate config without {cs} parameters."
                     )
-                
-                if 'validators_addrs' not in existing_config['esbocs']:
+
+                if 'validators_addrs' not in existing_config[cs]:
                     raise RuntimeError(
-                        f"CRITICAL: validators_addrs not found in [esbocs] section! "
+                        f"CRITICAL: validators_addrs not found in [{cs}] section! "
                         f"Cannot regenerate config without validators_addrs parameter."
                     )
-                if 'auth_certs_prefix' not in existing_config['esbocs']:
+                if 'auth_certs_prefix' not in existing_config[cs]:
                     raise RuntimeError(
-                        f"CRITICAL: auth_certs_prefix not found in [esbocs] section! "
+                        f"CRITICAL: auth_certs_prefix not found in [{cs}] section! "
                         f"Cannot regenerate config without auth_certs_prefix parameter."
                     )
-                
-                validators_addrs_from_config = existing_config['esbocs']['validators_addrs'].strip()
+
+                validators_addrs_from_config = existing_config[cs]['validators_addrs'].strip()
                 existing_main_params['validators_addrs'] = validators_addrs_from_config
-                existing_main_params['auth_certs_prefix'] = existing_config['esbocs']['auth_certs_prefix'].strip()
+                existing_main_params['auth_certs_prefix'] = existing_config[cs]['auth_certs_prefix'].strip()
                 # PoS (default): must match ConfigGenerator initial main.cfg (poa_mode=false).
                 # Do not flip to PoA on regeneration — that breaks srv_stake / delegated validators.
-                _raw_poa = existing_config['esbocs'].get('poa_mode', 'false')
+                _raw_poa = existing_config[cs].get('poa_mode', 'false')
                 existing_main_params['poa_mode'] = (
                     str(_raw_poa).strip().lower() if _raw_poa is not None else 'false'
                 )
@@ -692,12 +756,12 @@ class GenesisConfigManager(BaseGenesisManager):
                 
                 # CRITICAL: Preserve fee_addr from existing config if not provided
                 if not fee_addr:
-                    if 'fee_addr' not in existing_config['esbocs']:
+                    if 'fee_addr' not in existing_config[cs]:
                         raise RuntimeError(
-                            f"CRITICAL: fee_addr not found in [esbocs] section and not provided as parameter! "
+                            f"CRITICAL: fee_addr not found in [{cs}] section and not provided as parameter! "
                             f"Cannot regenerate config without fee_addr."
                         )
-                    existing_fee_addr = existing_config['esbocs']['fee_addr'].strip()
+                    existing_fee_addr = existing_config[cs]['fee_addr'].strip()
                     if not existing_fee_addr:
                         raise RuntimeError(
                             f"CRITICAL: fee_addr is empty in existing config and not provided as parameter! "
@@ -709,18 +773,42 @@ class GenesisConfigManager(BaseGenesisManager):
                               note="fee_addr not provided, reading from existing config")
         
         # CRITICAL: Keep existing validators_addrs and determine min_validators_count
-        # IMPORTANT: SDK check in dap_chain_cs_esbocs.c line 298:
+        # IMPORTANT: SDK check in dap_chain_cs_chipchain.c line 298:
         #   if (!l_validators_count || l_node_addrs_count < l_validators_count) return -2;
         # SDK REQUIRES: validators_addrs must contain AT LEAST min_validators_count addresses
         #
         # poa_mode is independent: false => PoS (validators from stake/delegation);
         # true => PoA (validators_addrs list is authoritative).
-        if 'validators_addrs' not in existing_main_params:
-            raise RuntimeError(
-                f"CRITICAL: validators_addrs not found in existing_main_params! "
-                f"Cannot regenerate config without validators_addrs."
-            )
-        validators_addrs_value = existing_main_params['validators_addrs']
+        # Always re-collect validator addresses from certificates.
+        # The existing config may have stale addresses from a previous topology.
+        # Certificates are the source of truth — they're regenerated on each clean run.
+        certs_cache = config_generator.certs_cache
+        fresh_addrs = []
+        for nid in node_ids:
+            addr_file = certs_cache / f"node{nid}" / "validator_addr.txt"
+            if addr_file.exists():
+                try:
+                    addr = addr_file.read_text().strip()
+                    if addr:
+                        fresh_addrs.append(addr)
+                except Exception:
+                    pass
+        if fresh_addrs:
+            validators_addrs_value = f"[{','.join(fresh_addrs)}]"
+            logger.info("validators_addrs_recollected_from_certificates",
+                       validators=validators_addrs_value[:50],
+                       count=len(fresh_addrs),
+                       note="Always re-collect from certs to avoid stale addresses")
+        else:
+            # Fallback: use existing config if certs not available
+            if 'validators_addrs' not in existing_main_params:
+                raise RuntimeError(
+                    f"CRITICAL: validators_addrs not found in existing_main_params and certs empty! "
+                    f"Cannot regenerate config without validators_addrs."
+                )
+            validators_addrs_value = existing_main_params['validators_addrs']
+            logger.warning("validators_addrs_fallback_to_existing_config",
+                         note="Certs empty, falling back to existing config")
         
         # Extract validator count from validators_addrs to calculate min_validators_count
         import re
@@ -745,15 +833,17 @@ class GenesisConfigManager(BaseGenesisManager):
             'static_genesis_block': main_genesis_hash if main_genesis_hash else '',
             'is_static_genesis_block': 'true' if main_genesis_hash else 'false',
             # Preserve existing parameters from config files
-            'auth_certs_number': existing_zerochain_params['auth_certs_number'],
-            'auth_certs_number_verify': existing_zerochain_params['auth_certs_number_verify'],
-            'root_nodes_addrs': existing_zerochain_params['authorized_nodes_addrs'],
+            'auth_certs_number': existing_zerochain_params.get('auth_certs_number', ''),
+            'auth_certs_number_verify': existing_zerochain_params.get('auth_certs_number_verify', ''),
+            'root_nodes_addrs': existing_zerochain_params.get('authorized_nodes_addrs', ''),
             'validators_addrs': validators_addrs_value,  # Keep for zerochain compatibility
             'mainchain_validators_addrs': validators_addrs_value,  # CRITICAL: Master validators for mainchain
-            'min_validators_count': min_validators_count,  # CRITICAL: Set based on validators_addrs
+            'min_validators_count': existing_zerochain_params.get('min_validators_count', min_validators_count),
             'poa_mode': existing_main_params.get('poa_mode', 'false'),
             'fee_addr': fee_addr if fee_addr else '',  # Use preserved fee_addr or empty string
             'genesis_mode': 'false',  # Disable genesis mode after genesis
+            # Pass consensus section for zerochain template rendering
+            'consensus_section': self._get_consensus_section({'chain': {'consensus': existing_zerochain_params.get('consensus', 'dag_poa')}}) if existing_zerochain_params.get('consensus') else 'dag_poa',
         }
         
         # Log fee_addr preservation
@@ -774,8 +864,8 @@ class GenesisConfigManager(BaseGenesisManager):
         
         # Render all chain templates ONCE with the preserved genesis hashes
         rendered_chain_configs = {}
-        chains_template_dir = config_generator.templates_dir / "chains"
-        if not chains_template_dir.exists():
+        chains_template_dir = config_generator._resolve_template("chains")
+        if not chains_template_dir or not chains_template_dir.exists():
             logger.error("chain_templates_directory_missing", path=str(chains_template_dir))
             return
         
@@ -802,11 +892,18 @@ class GenesisConfigManager(BaseGenesisManager):
                     f"Cannot proceed - this would overwrite config with empty static_genesis_event."
                 )
             
-            if not chain_context['auth_certs_number'] or not chain_context['root_nodes_addrs']:
+            # Validate consensus-specific required parameters
+            if chain_context['consensus_section'] == 'dag_poa':
+                if not chain_context['auth_certs_number'] or not chain_context['root_nodes_addrs']:
+                    raise RuntimeError(
+                        f"CRITICAL: auth_certs_number or root_nodes_addrs is empty when trying to regenerate zerochain.cfg! "
+                        f"auth_certs_number={chain_context['auth_certs_number']}, "
+                        f"root_nodes_addrs={chain_context['root_nodes_addrs'][:50] if chain_context['root_nodes_addrs'] else 'empty'}. "
+                        f"Cannot proceed - this would overwrite config with empty parameters."
+                    )
+            elif not chain_context['root_nodes_addrs']:
                 raise RuntimeError(
-                    f"CRITICAL: auth_certs_number or root_nodes_addrs is empty when trying to regenerate zerochain.cfg! "
-                    f"auth_certs_number={chain_context['auth_certs_number']}, "
-                    f"root_nodes_addrs={chain_context['root_nodes_addrs'][:50]}. "
+                    f"CRITICAL: root_nodes_addrs is empty when trying to regenerate zerochain.cfg! "
                     f"Cannot proceed - this would overwrite config with empty parameters."
                 )
         
@@ -830,14 +927,18 @@ class GenesisConfigManager(BaseGenesisManager):
     
     def read_static_genesis_event_from_config(self, chain_name: str, node_id: int) -> Optional[str]:
         """
-        Read static_genesis_event from chain config file on HOST filesystem.
-        
+        Read static genesis hash from chain config on HOST filesystem.
+
+        Supports both:
+        - DAG: [dag] static_genesis_event
+        - Blocks (chipchain/esbocs): [blocks] static_genesis_block
+
         Args:
             chain_name: Chain name (e.g., "zerochain")
             node_id: Node ID
-            
+
         Returns:
-            Genesis event hash or None if not found
+            Genesis event/block hash or None if not found
         """
         try:
             from ..config.manager import get_config_loader
@@ -850,46 +951,60 @@ class GenesisConfigManager(BaseGenesisManager):
                 )
             cache_dir_relative = paths_config['cache_dir']
             cache_dir = (self.base_path / cache_dir_relative).resolve()
-            
+
             config_file = cache_dir / "configs" / f"node{node_id}" / "network" / self.network_name / f"{chain_name}.cfg"
-            
+
             if not config_file.exists():
                 logger.warning("config_file_not_found_for_reading_genesis",
                              node_id=node_id,
                              chain=chain_name,
                              path=str(config_file))
                 return None
-            
-            # Use centralized config manager
+
             config_loader = get_config_loader()
             config = config_loader.load_config_file(config_file)
-            
-            if 'dag' not in config:
+
+            # Prefer chain-type detection; fall back to whichever section exists.
+            from ..utils.chain_type import chain_uses_dag, read_chain_consensus_from_host
+            consensus = None
+            try:
+                consensus = read_chain_consensus_from_host(chain_name, network=self.network_name)
+            except Exception:
+                consensus = config.get('chain', 'consensus', fallback=None) if 'chain' in config else None
+            is_dag = chain_uses_dag(chain_name, consensus)
+
+            static_genesis = None
+            source = None
+            if is_dag and 'dag' in config and config.get('dag', 'static_genesis_event', fallback='').strip():
+                static_genesis = config.get('dag', 'static_genesis_event', fallback='').strip()
+                source = 'dag.static_genesis_event'
+            elif (not is_dag) and 'blocks' in config and config.get('blocks', 'static_genesis_block', fallback='').strip():
+                static_genesis = config.get('blocks', 'static_genesis_block', fallback='').strip()
+                source = 'blocks.static_genesis_block'
+            else:
+                # Last-resort: accept either section if present (mixed/legacy configs).
+                if 'blocks' in config and config.get('blocks', 'static_genesis_block', fallback='').strip():
+                    static_genesis = config.get('blocks', 'static_genesis_block', fallback='').strip()
+                    source = 'blocks.static_genesis_block'
+                elif 'dag' in config and config.get('dag', 'static_genesis_event', fallback='').strip():
+                    static_genesis = config.get('dag', 'static_genesis_event', fallback='').strip()
+                    source = 'dag.static_genesis_event'
+
+            if not static_genesis:
                 raise RuntimeError(
-                    f"CRITICAL: [dag] section not found in config at {config_file}! "
-                    f"Cannot read static_genesis_event without [dag] section."
+                    f"CRITICAL: no static genesis hash in {config_file} "
+                    f"(looked for [dag] static_genesis_event and [blocks] static_genesis_block; "
+                    f"consensus={consensus!r}, sections={list(config.sections())})"
                 )
-            
-            if 'static_genesis_event' not in config['dag']:
-                raise RuntimeError(
-                    f"CRITICAL: static_genesis_event not found in [dag] section at {config_file}! "
-                    f"Cannot read genesis event hash without static_genesis_event parameter."
-                )
-            
-            static_genesis_event = config['dag']['static_genesis_event'].strip()
-            if not static_genesis_event:
-                raise RuntimeError(
-                    f"CRITICAL: static_genesis_event is empty in config at {config_file}! "
-                    f"Cannot use empty genesis event hash."
-                )
-            
-            logger.info("static_genesis_event_read_from_config",
+
+            logger.info("static_genesis_read_from_config",
                       node_id=node_id,
                       chain=chain_name,
-                      hash=static_genesis_event[:16],
+                      source=source,
+                      hash=static_genesis[:16],
                       path=str(config_file))
-            return static_genesis_event
-            
+            return static_genesis
+
         except Exception as e:
             logger.error("failed_to_read_static_genesis_event_from_config",
                         node_id=node_id,
@@ -927,13 +1042,14 @@ class GenesisConfigManager(BaseGenesisManager):
         
         config = config_loader.load_config_file(config_file)
         
-        if 'esbocs' not in config:
-            raise RuntimeError(f"[esbocs] section not found in {config_file}")
+        cs = self._get_consensus_section(config)
+        if cs not in config:
+            raise RuntimeError(f"[{cs}] section not found in {config_file}")
         
-        if 'fee_addr' not in config['esbocs']:
-            raise RuntimeError(f"fee_addr not found in [esbocs] section at {config_file}")
+        if 'fee_addr' not in config[cs]:
+            raise RuntimeError(f"fee_addr not found in [{cs}] section at {config_file}")
         
-        fee_addr = config['esbocs']['fee_addr'].strip()
+        fee_addr = config[cs]['fee_addr'].strip()
         if not fee_addr:
             raise RuntimeError(f"fee_addr is empty in {config_file}")
         

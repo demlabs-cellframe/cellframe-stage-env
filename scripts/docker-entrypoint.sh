@@ -22,7 +22,11 @@ mkdir -p "$CRASH_DIR"
 cd "$CRASH_DIR"
 
 if ldd /opt/cellframe-node/bin/cellframe-node 2>/dev/null | grep -q libasan; then
-    export ASAN_OPTIONS="detect_leaks=0:halt_on_error=0:abort_on_error=0:print_stacktrace=1:detect_odr_violation=0"
+    # Respect ASAN_OPTIONS from environment (set by compose with debug_build)
+    # otherwise use sensible defaults that catch errors but don't stop on leaks
+    if [ -z "$ASAN_OPTIONS" ]; then
+        export ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:abort_on_error=1:print_stacktrace=1:detect_odr_violation=0"
+    fi
     echo "ASAN enabled: $ASAN_OPTIONS"
 fi
 
@@ -41,6 +45,9 @@ cleanup() {
 }
 trap cleanup SIGTERM SIGINT SIGHUP SIGQUIT
 
+# Ensure required directories exist (plugins dir is checked by dap_sdk_init)
+mkdir -p /opt/cellframe-node/var/lib/plugins
+
 # Remove stale MDBX lock files — may remain from snapshot restore or
 # data cloning and prevent the database from opening.
 find /opt/cellframe-node/var/lib -name "mdbx.lck" -delete 2>/dev/null
@@ -49,22 +56,32 @@ echo "Starting cellframe-node..."
 if [ "${DEBUG_GDB:-0}" = "1" ] && command -v gdb >/dev/null 2>&1; then
     echo "Running under gdb (DEBUG_GDB=1) — core dumps enabled for crash analysis"
     GDB_INIT="/tmp/gdb-init-${NODE_ID}"
-    cat > "$GDB_INIT" << 'GDBEOF'
+    # Persist gdb's backtrace log to the bind-mounted log dir so it survives
+    # container exit (we use SIGINT-triggered dumps for hang diagnosis, which
+    # cause gdb to quit the inferior after dumping per the script below).
+    GDB_BT_LOG="/opt/cellframe-node/var/log/gdb-bt.log"
+    cat > "$GDB_INIT" << GDBEOF
 set pagination off
 set confirm off
 handle SIGPIPE nostop noprint pass
 handle SIGTERM nostop noprint pass
+set logging file ${GDB_BT_LOG}
+set logging overwrite on
+set logging redirect on
 run -D 5
 printf "\n=== GDB: inferior stopped/exited ===\n"
 info inferiors
+set logging on
 printf "\n=== CRASH BACKTRACE ===\n"
+info threads
 thread apply all bt full
 printf "\n=== END BACKTRACE ===\n"
+set logging off
 python
 import gdb
 try:
-    sig = int(gdb.parse_and_eval("$_exitsignal"))
-    ec = int(gdb.parse_and_eval("$_exitcode"))
+    sig = int(gdb.parse_and_eval("\$_exitsignal"))
+    ec = int(gdb.parse_and_eval("\$_exitcode"))
     code = (128 + sig) if sig else ec
     gdb.execute("quit %d" % code)
 except Exception:

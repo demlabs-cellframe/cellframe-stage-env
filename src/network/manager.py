@@ -35,7 +35,11 @@ logger = get_logger(__name__)
 class NetworkManager:
     """Manage cellframe test network lifecycle."""
     
-    def __init__(self, base_path: Path, topology_name: str = "default", config_path: Optional[Path] = None):
+    def __init__(self, base_path: Path, topology_name: str = "default", config_path: Optional[Path] = None,
+                 suite_custom_templates_dir: Optional[Path] = None,
+                 suite_custom_genesis_scenario: Optional[str] = None,
+                 suite_custom_phase1_scenario: Optional[str] = None,
+                 suite_custom_scenarios_dir: Optional[Path] = None):
         """
         Initialize network manager.
         
@@ -43,10 +47,18 @@ class NetworkManager:
             base_path: Base path to stage-env directory
             topology_name: Name of topology to use
             config_path: Optional path to stage-env.cfg
+            suite_custom_templates_dir: Optional path to custom templates dir from suite
+            suite_custom_genesis_scenario: Optional custom phase2 genesis scenario name
+            suite_custom_phase1_scenario: Optional custom phase1 genesis scenario name
+            suite_custom_scenarios_dir: Optional path to custom scenarios dir from suite
         """
         self.base_path = base_path
         self.topology_name = topology_name
         self.config_path = config_path
+        self._suite_custom_templates_dir = suite_custom_templates_dir
+        self._suite_custom_genesis_scenario = suite_custom_genesis_scenario
+        self._suite_custom_phase1_scenario = suite_custom_phase1_scenario
+        self._suite_custom_scenarios_dir = suite_custom_scenarios_dir
         
         # Keep containers running after tests (for debugging)
         self.keep_running = False
@@ -69,6 +81,13 @@ class NetworkManager:
         
         # Config generator
         self.config_generator = ConfigGenerator(base_path, config_path)
+        # If suite specifies custom_templates_dir, set it on the generator
+        if hasattr(self, '_suite_custom_templates_dir') and self._suite_custom_templates_dir:
+            self.config_generator.custom_templates_dir = self._suite_custom_templates_dir
+            self.config_generator.custom_topology_dir = self._suite_custom_templates_dir / "topologies" if (self._suite_custom_templates_dir / "topologies").exists() else None
+            # Also set on config loader for topology loading
+            if self.config_generator.custom_topology_dir:
+                self.config_loader._custom_topologies_dir = self.config_generator.custom_topology_dir
         
         # Docker compose manager
         self.compose = DockerComposeManager(
@@ -84,7 +103,8 @@ class NetworkManager:
         self.genesis = GenesisInitializer(
             base_path,
             network_name=self.topology.network.name,
-            config_path=config_path
+            config_path=config_path,
+            custom_templates_dir=suite_custom_templates_dir
         )
         
         # Node lifecycle manager for graceful restarts
@@ -252,14 +272,17 @@ class NetworkManager:
         return default_dir
 
     def _sdk_branch_for_tools(self) -> str:
-        """Derive dap-sdk git branch from genesis version (v5.8 -> release-5.8)."""
+        """Derive dap-sdk git branch; prefer [paths] sdk_git_branch."""
+        explicit = (self.paths_config.get("sdk_git_branch") or "").strip()
+        if explicit and explicit.lower() != "auto":
+            return explicit
         ver = self._genesis_version_dir
         if ver and ver.startswith("v"):
             suffix = ver[1:]
             if suffix.endswith(".x"):
                 suffix = suffix[:-2] + ".0"
             return f"release-{suffix}"
-        return "release-6.0"
+        return "current"
 
     async def prepare(self, rebuild: bool = False) -> None:
         """Restore snapshot, generate configs and compose — but do NOT start containers.
@@ -291,6 +314,7 @@ class NetworkManager:
             self.config_generator.generate_all(self.topology, node_configs, force=rebuild)
         else:
             self._remap_seed_nodes_for_shard(node_configs)
+            self._regenerate_configs_after_restore(node_configs)
 
         cache_dir_relative = self.paths_config.get('cache_dir', 'cache')
         node_source_config = self.config_loader.get_node_source_config()
@@ -318,15 +342,16 @@ class NetworkManager:
         """Adapt snapshot data for the current shard subnet.
 
         Snapshot data originates from the genesis shard (shard-0).  In parallel
-        mode every shard uses a shifted subnet, so we remap
-        ``seed_nodes_hosts`` IPs in **all** network configs (not just the
-        primary network).  Nodes may be configured for multiple networks
-        (e.g. ``vpntest`` + ``stagenet``); leaving any config un-remapped
-        causes TCP SYN hangs to unreachable shard-0 IPs.
+        mode every shard uses a shifted subnet, so we remap:
+        1. ``seed_nodes_hosts`` IPs in **all** network configs
+        2. ``ext_address`` in each node's ``cellframe-node.cfg``
+
+        Without (2) nodes announce themselves with the genesis-shard IP,
+        so peers never establish links to the correct container address.
 
         GDB is intentionally preserved: the balancer requires the node list
         stored there to return peers (HTTP 204 otherwise).  Stale shard-0 IPs
-        in GDB entries are corrected by nodes re-registering on startup.
+        in GDB entries are corrected by ``_fix_stale_node_list``.
         """
         import re as _re
 
@@ -337,7 +362,16 @@ class NetworkManager:
         cache_dir = self.paths_config.get('cache_dir', 'cache')
         configs_cache = (self.base_path / cache_dir / 'configs').resolve()
 
-        seed_re = _re.compile(r'(?m)^(seed_nodes_hosts\s*=\s*)\[([^\]]*)\]')
+        # Bracketed host lists. ``permanent_nodes_hosts`` lives next to
+        # ``seed_nodes_hosts`` and points to root nodes that masters/full nodes
+        # use as their bootstrap path before GDB is populated. If we miss it,
+        # masters keep dialling the genesis-shard subnet (e.g. 172.20.0.x),
+        # which is unreachable from the new shard subnet (e.g. 172.22.0.x),
+        # so they never establish links and stay in NET_STATE_LINKS_CONNECTING.
+        bracketed_hosts_re = _re.compile(
+            r'(?m)^((?:seed_nodes_hosts|permanent_nodes_hosts)\s*=\s*)\[([^\]]*)\]'
+        )
+        ext_addr_re = _re.compile(r'(?m)^(ext_address\s*=\s*)(\d+\.\d+\.\d+\.\d+)')
 
         def _remap(hosts_str):
             remapped = []
@@ -353,9 +387,6 @@ class NetworkManager:
                     remapped.append(entry)
             return '[' + ','.join(remapped) + ']'
 
-        # Regex to remap ext_address in cellframe-node.cfg
-        ext_addr_re = _re.compile(r'(?m)^(ext_address\s*=\s*)([\d]+\.[\d]+\.[\d]+\.[\d]+)')
-
         def _remap_ip(old_ip: str) -> str:
             octets = old_ip.split('.')
             if len(octets) == 4:
@@ -363,13 +394,15 @@ class NetworkManager:
             return old_ip
 
         patched = 0
+        genesis_prefix_detected: Optional[str] = None
+
         for node in node_configs:
-            # Remap seed_nodes_hosts in network/*.cfg
+            # Remap seed_nodes_hosts and permanent_nodes_hosts in network/*.cfg
             net_dir = configs_cache / f"node{node.node_id}" / "network"
             if net_dir.is_dir():
                 for net_cfg in net_dir.glob("*.cfg"):
                     content = net_cfg.read_text()
-                    new_content = seed_re.sub(
+                    new_content = bracketed_hosts_re.sub(
                         lambda m: m.group(1) + _remap(m.group(2)),
                         content,
                     )
@@ -390,24 +423,128 @@ class NetworkManager:
                     main_cfg.write_text(new_content)
                     patched += 1
 
-        if patched:
+        # Remap ext_address in cellframe-node.cfg for each node
+        ext_patched = 0
+        for node in node_configs:
+            node_cfg = configs_cache / f"node{node.node_id}" / "cellframe-node.cfg"
+            if not node_cfg.is_file():
+                continue
+            content = node_cfg.read_text()
+            new_content = ext_addr_re.sub(
+                lambda m: m.group(1) + node.ip_address,
+                content,
+            )
+            if new_content != content:
+                node_cfg.write_text(new_content)
+                ext_patched += 1
+
+        if patched or ext_patched:
             logger.info("remapped_seed_nodes_for_shard",
-                       new_prefix=new_prefix, patched_files=patched)
+                       new_prefix=new_prefix, patched_seed_files=patched,
+                       patched_ext_address=ext_patched)
 
-    def _regenerate_plugins_after_restore(self, node_configs) -> None:
-        """Regenerate plugins.cfg for all nodes after snapshot restore.
+    def _regenerate_configs_after_restore(self, node_configs) -> None:
+        """Re-render ``cellframe-node.cfg.d`` snippets from current templates.
 
-        plugins.cfg depends on the runtime [plugins] config section, not on the
-        snapshot contents.  A snapshot created by a different config (e.g. node
-        base tests without [plugins] enabled=true) would leave plugins disabled.
+        Snapshots may have been created with older template versions.  Re-
+        rendering ensures that any template changes (e.g. new role-specific
+        settings like ``mempool_autoproc``) take effect without requiring a
+        full snapshot rebuild.
         """
+        from jinja2 import Template as J2Template
+
         cache_dir = self.paths_config.get('cache_dir', 'cache')
         configs_cache = (self.base_path / cache_dir / 'configs').resolve()
+        certs_cache = (self.base_path / cache_dir / 'certs').resolve()
+        network_name = self.topology.network.name
+
+        cfg_d_template_dir = (
+            self.config_generator._resolve_template("cellframe-node.cfg.d")
+        )
 
         for node in node_configs:
             node_cfg_d = configs_cache / f"node{node.node_id}" / "cellframe-node.cfg.d"
             node_cfg_d.mkdir(parents=True, exist_ok=True)
+
+            if cfg_d_template_dir and cfg_d_template_dir.is_dir():
+                snippet_ctx = {'network_name': network_name}
+                for cfg_snippet in cfg_d_template_dir.glob("*.cfg"):
+                    content = cfg_snippet.read_text()
+                    if '{{' in content or '{%' in content:
+                        rendered = J2Template(content).render(**snippet_ctx)
+                    else:
+                        rendered = content
+                    (node_cfg_d / cfg_snippet.name).write_text(rendered)
+
             self.config_generator._generate_plugins_config(node_cfg_d, node)
+
+        # Fix stale authorized_nodes_addrs in main.cfg after snapshot restore.
+        # The snapshot may have addresses from a previous topology. Re-collect
+        # from cert files (source of truth) and update main.cfg if mismatched.
+        self._fix_stale_validator_addrs(configs_cache, certs_cache, network_name, node_configs)
+
+    def _fix_stale_validator_addrs(self, configs_cache, certs_cache, network_name, node_configs):
+        """Fix stale validator addresses in main.cfg after snapshot restore."""
+        from jinja2 import Template as J2Template
+        import re
+
+        # Collect master node IDs (consensus_participation, not seed)
+        master_node_ids = [n.node_id for n in node_configs
+                          if getattr(n, 'consensus_participation', False) and not n.is_seed_node]
+        if not master_node_ids:
+            return
+
+        # Read fresh addresses from cert files
+        fresh_addrs = []
+        for nid in master_node_ids:
+            addr_file = certs_cache / f"node{nid}" / "validator_addr.txt"
+            if addr_file.exists():
+                try:
+                    addr = addr_file.read_text().strip()
+                    if addr:
+                        fresh_addrs.append(addr)
+                except Exception:
+                    pass
+
+        if not fresh_addrs:
+            return
+
+        fresh_addrs_str = f"[{','.join(fresh_addrs)}]"
+
+        # Check and fix each node's main.cfg
+        for node in node_configs:
+            main_cfg = configs_cache / f"node{node.node_id}" / "network" / network_name / "main.cfg"
+            if not main_cfg.exists():
+                continue
+
+            try:
+                content = main_cfg.read_text()
+                # Find current authorized_nodes_addrs
+                match = re.search(r'authorized_nodes_addrs=\[([^\]]*)\]', content)
+                if match:
+                    current = match.group(1).strip()
+                    current_addrs = [a.strip() for a in current.split(',') if a.strip()]
+                    if set(current_addrs) != set(fresh_addrs):
+                        new_content = content.replace(
+                            f'authorized_nodes_addrs=[{current}]',
+                            f'authorized_nodes_addrs={fresh_addrs_str}'
+                        )
+                        # Also fix validators_addrs if present
+                        match2 = re.search(r'validators_addrs=\[([^\]]*)\]', new_content)
+                        if match2:
+                            current2 = match2.group(1).strip()
+                            new_content = new_content.replace(
+                                f'validators_addrs=[{current2}]',
+                                f'validators_addrs={fresh_addrs_str}'
+                            )
+                        main_cfg.write_text(new_content)
+                        logger.info("fixed_stale_validator_addrs",
+                                   node_id=node.node_id,
+                                   old=current[:50],
+                                   new=fresh_addrs_str[:50])
+            except Exception as e:
+                logger.warning("failed_to_fix_stale_addrs",
+                             node_id=node.node_id, error=str(e))
 
     async def _purge_nodes_list_before_snapshot(self, node_configs) -> None:
         """Delete all entries from ``<net>.nodes.list`` via CLI before snapshot.
@@ -450,38 +587,131 @@ class NetworkManager:
             logger.warning("nodes_list_purge_failed", error=str(exc),
                           note="Shards may have stale IPs in GDB")
 
-    def _fix_stale_node_list(self, node_configs) -> None:
-        """Clear stale GDB ``nodes.list`` data BEFORE starting containers.
+    def _fix_stale_node_list(self, node_configs) -> bool:
+        """Clear stale GDB node list data for non-genesis shards BEFORE starting containers.
 
-        Snapshots are created from the genesis shard (shard-0, subnet 172.22.0.0/16).
-        Every shard restored from that snapshot will inherit shard-0 peer IPs in
-        its MDBX global-DB.  For non-zero shards those IPs are unreachable, so
-        nodes would populate their nodes.list with wrong addresses and never
-        establish P2P links.
+        Snapshots are created from the genesis shard (shard-0, typically subnet 172.20.0.0/16).
+        Every shard restored from that snapshot inherits shard-0 peer IPs in its GDB.
+        For non-zero shards those IPs are unreachable, causing nodes to fail connecting.
 
-        Deleting the MDBX **only affects the global-DB** (peers, runtime metadata).
-        Blockchain data lives in ``lib/network/<net>/`` and is NOT touched.
-        Nodes will rebuild their peers list from ``seed_nodes_hosts`` on first boot.
+        We only delete node list/states GDB - other GDB files (chain, mempool) are preserved.
+
+        Returns:
+            True if GDB files were purged, False otherwise.
         """
+        import subprocess as _sp
+
+        # Genesis prefix is captured by _remap_seed_nodes_for_shard before
+        # it rewrites the network configs; if not available, fall back to delete.
+        old_prefix: Optional[str] = getattr(self, '_genesis_net_prefix', None)
+        settings = self.topology.network_settings
+        new_prefix = '.'.join(settings.base_ip.split('.')[:3])
+        net_name = self.topology.network.name
+
+        if old_prefix is None:
+            logger.warning("genesis_prefix_unknown",
+                           note="falling back to mdbx_purge")
+            self._fix_stale_node_list_fallback(node_configs)
+            return
+
+        if old_prefix == new_prefix:
+            logger.info("stale_node_list_skip",
+                        reason="shard-0 (genesis subnet), no remapping needed",
+                        prefix=new_prefix)
+            return
+
         cache_dir = self.paths_config.get('cache_dir', 'cache')
         cache_path = (self.base_path / cache_dir).resolve()
 
-        purged = 0
+        updated = 0
         for nc in node_configs:
             mdbx_dir = (
                 cache_path / "data" / f"node{nc.node_id}"
                 / "lib" / "global_db" / "gdb-mdbx"
             )
-            for fname in ("mdbx.dat", "mdbx.lck"):
-                f = mdbx_dir / fname
+            if not mdbx_dir.exists():
+                logger.debug("mdbx_dir_not_found",
+                             node_id=nc.node_id, path=str(mdbx_dir))
+                continue
+            try:
+                result = _sp.run(
+                    [
+                        "docker", "run", "--rm",
+                        "-v", f"{mdbx_dir}:/dbdata",
+                        "cf-tools:latest",
+                        "/usr/local/bin/dap-gdb-tool",
+                        "--driver", "mdbx",
+                        "--db-path", "/dbdata",
+                        "node-rehost-all", net_name, old_prefix, new_prefix,
+                    ],
+                    capture_output=True, text=True, timeout=30,
+                )
+                if result.returncode != 0:
+                    logger.warning("node_rehost_all_failed",
+                                   node_id=nc.node_id,
+                                   stderr=result.stderr.strip())
+                else:
+                    logger.info("node_rehost_all_ok",
+                                node_id=nc.node_id,
+                                old_prefix=old_prefix,
+                                new_prefix=new_prefix,
+                                output=result.stdout.strip())
+                    updated += 1
+            except _sp.TimeoutExpired:
+                logger.warning("node_rehost_all_timeout", node_id=nc.node_id)
+            except Exception as exc:
+                logger.warning("node_rehost_all_exception",
+                               node_id=nc.node_id, error=str(exc))
+
+        logger.info("stale_node_list_fixed",
+                    nodes=len(node_configs),
+                    entries_updated=updated,
+                    old_prefix=old_prefix,
+                    new_prefix=new_prefix,
+                    method="dap_gdb_tool_node_rehost_all")
+
+        if updated == 0 and len(node_configs) > 0:
+            logger.warning("node_rehost_all_all_failed",
+                           note="Falling back to MDBX purge to prevent stale IPs on startup")
+            self._fix_stale_node_list_fallback(node_configs)
+
+    def _fix_stale_node_list_fallback(self, node_configs) -> None:
+        """Fallback: delete MDBX files when genesis prefix is unknown.
+
+        Nodes will rebuild their peers list from ``seed_nodes_hosts`` on
+        first boot (combined with ``_register_nodes_after_restore``).
+        """
+        import subprocess as _sp
+
+        cache_dir = self.paths_config.get('cache_dir', 'cache')
+        cache_dir_str = str(cache_dir)
+        
+        is_non_genesis_shard = 'shard-' in cache_dir_str and '/shard-0' not in cache_dir_str
+        
+        if not is_non_genesis_shard:
+            logger.info("stale_node_list_check",
+                        note="Genesis shard - GDB files preserved",
+                        cache_dir=cache_dir)
+            return False
+
+        cache_path = (self.base_path / cache_dir).resolve()
+        net_name = self.topology.network.name
+
+        purged = 0
+        for nc in node_configs:
+            gdb_dir = (
+                cache_path / "data" / f"node{nc.node_id}"
+                / "lib" / "global_db" / "gdb-native"
+            )
+            for fname in (f"{net_name}.nodes.list.gdb", f"{net_name}.nodes.states.gdb"):
+                f = gdb_dir / fname
                 if f.exists():
                     try:
                         f.unlink()
                         purged += 1
+                        logger.debug("deleted_stale_gdb", file=str(f))
                     except OSError:
-                        # File may be root-owned if chown post-extract failed
                         try:
-                            import subprocess as _sp
                             _sp.run(["sudo", "rm", "-f", str(f)],
                                     capture_output=True, timeout=5)
                             purged += 1
@@ -489,9 +719,11 @@ class NetworkManager:
                             pass
 
         logger.info("stale_node_list_fixed",
-                     nodes=len(node_configs),
-                     entries_updated=purged,
-                     method="mdbx_purge")
+                    nodes=len(node_configs),
+                    files_deleted=purged,
+                    cache_dir=cache_dir,
+                    note="Non-genesis shard - stale GDB entries purged")
+        return purged > 0
 
     async def _register_nodes_after_restore(self, node_configs) -> None:
         """Register all nodes in each other's node-list via CLI.
@@ -501,9 +733,17 @@ class NetworkManager:
         Without explicit registration the balancer returns HTTP 204,
         P2P links are never established and consensus halts.
 
+        This function is intentionally called BEFORE wait_for_nodes_online so
+        that shard-specific IPs are present in the GDB when the link_manager
+        starts its first retry cycle (nodes rebuild the GDB from chain data
+        with genesis IPs within seconds of startup; injecting correct IPs
+        early lets the link_manager use them on the next attempt).
+
         This mirrors what Phase 1 YAML does during full genesis.
         """
+        import asyncio as _asyncio
         import subprocess
+        import asyncio
         from ..utils.project import make_container_name
 
         net_name = self.topology.network.name
@@ -517,26 +757,44 @@ class NetworkManager:
                 f".{int(base_ip_parts[3]) + nc.node_id - 1}"
             )
 
+        # Retry logic: node CLI might not be ready immediately after container start
+        max_attempts = 5
+        retry_delays = [5, 10, 15, 20, 30]  # exponential backoff
         addr_map: dict[int, str] = {}
-        for nc in node_configs:
-            container = make_container_name(f"node-{nc.node_id}")
-            try:
-                result = subprocess.run(
-                    ["docker", "exec", container, "sh", "-c",
-                     "cellframe-node-cli node dump -net " + net_name],
-                    capture_output=True, text=True, timeout=15)
-                if result.returncode == 0:
-                    import re
-                    m = re.search(r'Node addr:\s+(\S+)', result.stdout)
-                    if m:
-                        addr_map[nc.node_id] = m.group(1)
-            except Exception as exc:
-                logger.warning("node_addr_read_failed",
-                               node_id=nc.node_id, error=str(exc))
+        
+        for attempt in range(max_attempts):
+            addr_map.clear()
+            for nc in node_configs:
+                container = make_container_name(f"node-{nc.node_id}")
+                try:
+                    result = subprocess.run(
+                        ["docker", "exec", container, "sh", "-c",
+                         "cellframe-node-cli node dump -net " + net_name],
+                        capture_output=True, text=True, timeout=15)
+                    if result.returncode == 0:
+                        import re
+                        m = re.search(r'Node addr:\s+(\S+)', result.stdout)
+                        if m:
+                            addr_map[nc.node_id] = m.group(1)
+                except Exception as exc:
+                    logger.warning("node_addr_read_failed",
+                                   node_id=nc.node_id, error=str(exc), attempt=attempt+1)
+            
+            if addr_map:
+                logger.info("node_addrs_resolved", count=len(addr_map), 
+                           total=len(node_configs), attempt=attempt+1)
+                break
+            
+            if attempt < max_attempts - 1:
+                delay = retry_delays[attempt]
+                logger.warning("retrying_node_addr_resolution",
+                             attempt=attempt+1, max_attempts=max_attempts,
+                             delay=delay, note="CLI not ready yet")
+                await asyncio.sleep(delay)
 
         if not addr_map:
             logger.error("no_node_addrs_resolved",
-                        note="Cannot register nodes — node dump failed for all")
+                        note="Cannot register nodes — node dump failed for all after retries")
             return
 
         registered = 0
@@ -597,6 +855,7 @@ class NetworkManager:
         self,
         rebuild: bool = False,
         wait_ready: bool = True,
+        debug_build: bool = False,
     ) -> None:
         """
         Start the test network.
@@ -604,6 +863,7 @@ class NetworkManager:
         Args:
             rebuild: Rebuild Docker images before starting
             wait_ready: Wait for all nodes to be ready
+            debug_build: Build with debug symbols (no strip), ASAN, core dumps
         """
         logger.info("starting_network",
                    topology=self.topology_name,
@@ -633,7 +893,7 @@ class NetworkManager:
                 self.config_generator.generate_all(self.topology, node_configs, force=rebuild)
             else:
                 self._remap_seed_nodes_for_shard(node_configs)
-                self._regenerate_plugins_after_restore(node_configs)
+                self._regenerate_configs_after_restore(node_configs)
 
             cache_dir_relative = self.paths_config.get('cache_dir', 'cache')
             node_source_config = self.config_loader.get_node_source_config()
@@ -648,6 +908,7 @@ class NetworkManager:
                     'base_ip': settings.base_ip,
                 },
                 extra_services=self.docker_compose or None,
+                debug_build=debug_build,
             )
             if rebuild:
                 self.compose.build(no_cache=rebuild)
@@ -686,20 +947,31 @@ class NetworkManager:
                        snapshot=clean_state_name,
                        note="Starting containers from clean_state snapshot")
             
-            # Fix stale node list in GDB BEFORE starting containers
-            self._fix_stale_node_list(node_configs)
+            # Fix stale node list - for non-genesis shards, this deletes stale GDB files
+            # so nodes start fresh with correct IPs from seed_nodes_hosts config.
+            gdb_was_purged = self._fix_stale_node_list(node_configs)
 
             # Start ALL containers from restored clean_state
             all_services = [f"node-{i}" for i in range(1, len(root_nodes) + len(master_nodes) + len(full_nodes) + 1)]
             logger.info("starting_all_containers_from_clean_state", services=all_services)
             self.compose.up(services=all_services, detach=True, wait=False, no_build=False)
             
+            if gdb_was_purged:
+                # For non-genesis shards: GDB was cleared, so balancer has no nodes.
+                # Must register nodes BEFORE waiting for online, otherwise nodes can't
+                # get links from balancer (returns 204) and will timeout.
+                import asyncio
+                logger.info("registering_nodes_before_wait",
+                           note="GDB was purged - registering nodes to populate balancer")
+                await asyncio.sleep(15)  # Wait for node CLI to be ready
+                await self._register_nodes_after_restore(node_configs)
+            
             # Wait for all nodes to come online
             await self.state_manager.wait_for_nodes_online(node_configs, timeout=self.timeouts.get('startup', 600))
 
-            # Register nodes in each other's node-list so the balancer
-            # can return peers and P2P links are established.
-            await self._register_nodes_after_restore(node_configs)
+            if not gdb_was_purged:
+                # For genesis shard: register after online (GDB was preserved from snapshot)
+                await self._register_nodes_after_restore(node_configs)
 
             # Verify fee_addr is configured (should be set during genesis)
             first_root = root_nodes[0]
@@ -735,7 +1007,27 @@ class NetworkManager:
                 from ..scenarios.parser import ScenarioParser
                 
                 scenario_parser = ScenarioParser(self.base_path / "scenarios")
-                phase1_scenario = scenario_parser.load_scenario(f"genesis/{self._genesis_version_dir}/phase1_zerochain.yml")
+                
+                # Check for custom phase1 scenario from suite
+                phase1_name = "phase1_zerochain.yml"
+                if hasattr(self, '_suite_custom_phase1_scenario') and self._suite_custom_phase1_scenario:
+                    phase1_name = self._suite_custom_phase1_scenario
+                
+                # Try custom scenarios dir first, then default
+                phase1_loaded = False
+                if hasattr(self, '_suite_custom_scenarios_dir') and self._suite_custom_scenarios_dir:
+                    # Search for phase1 in custom scenarios: genesis/{version}/, genesis/v6.x/, genesis/
+                    for search_subdir in [f"genesis/{self._genesis_version_dir}", "genesis/v6.x", "genesis"]:
+                        custom_phase1_path = self._suite_custom_scenarios_dir / search_subdir / phase1_name
+                        if custom_phase1_path.exists():
+                            custom_parser = ScenarioParser(self._suite_custom_scenarios_dir)
+                            phase1_scenario = custom_parser.load_scenario(f"{search_subdir}/{phase1_name}")
+                            logger.info("using_custom_phase1_scenario", scenario=phase1_name, path=str(custom_phase1_path))
+                            phase1_loaded = True
+                            break
+                
+                if not phase1_loaded:
+                    phase1_scenario = scenario_parser.load_scenario(f"genesis/{self._genesis_version_dir}/{phase1_name}")
                 
                 # Get scenario debug setting from config
                 scenarios_config = self.config_loader.get_scenarios_config()
@@ -748,6 +1040,10 @@ class NetworkManager:
                     resolved = (project_root / custom_tpl_raw).resolve()
                     if resolved.is_dir():
                         custom_templates_dirs.append(resolved)
+                # Also add suite's custom templates dir
+                if hasattr(self, '_suite_custom_templates_dir') and self._suite_custom_templates_dir:
+                    if self._suite_custom_templates_dir not in custom_templates_dirs:
+                        custom_templates_dirs.insert(0, self._suite_custom_templates_dir)
                 
                 executor = ScenarioExecutor(
                     node_cli_path=self.node_cli_path,
@@ -860,16 +1156,21 @@ class NetworkManager:
                                         from ..config.manager import get_config_loader
                                         config_loader = get_config_loader()
                                         config = config_loader.load_config_file(zerochain_config_path)
-                                        static_genesis = config.get('dag', 'static_genesis_event', fallback='').strip() if 'dag' in config else ''
+                                        static_genesis = ''
+                                        if 'blocks' in config:
+                                            static_genesis = config.get('blocks', 'static_genesis_block', fallback='').strip()
+                                        if not static_genesis and 'dag' in config:
+                                            static_genesis = config.get('dag', 'static_genesis_event', fallback='').strip()
                                         if static_genesis:
                                             logger.info("zerochain_config_verified_before_snapshot",
                                                        node_id=node_id,
                                                        static_genesis_hash=static_genesis[:16],
                                                        path=str(zerochain_config_path))
                                         else:
-                                            logger.error("static_genesis_event_not_set_in_config",
+                                            logger.error("static_genesis_not_set_in_config",
                                                        node_id=node_id,
-                                                       path=str(zerochain_config_path))
+                                                       path=str(zerochain_config_path),
+                                                       sections=list(config.sections()))
                                     else:
                                         logger.error("zerochain_config_missing_before_snapshot",
                                                    node_id=node_id,
@@ -1045,31 +1346,32 @@ class NetworkManager:
             # CRITICAL: Verify values were read from configs BEFORE starting containers
             # If these values are missing, nodes will fail to load network
             if not static_genesis_hash:
-                logger.error("static_genesis_event_not_read_from_config_after_snapshot_restore",
+                logger.error("static_genesis_not_read_from_config_after_snapshot_restore",
                            config_path=str(zerochain_config_path),
-                           note="CRITICAL: static_genesis_event could not be read from restored configs! "
-                                "This means configs were not properly restored or are missing genesis event hash. "
-                                "Nodes will fail to load network without this value. "
-                                "Check snapshot restoration process.")
-                # Diagnostic: Try to read config file directly to see what's in it using centralized config manager
+                           note="CRITICAL: static genesis hash could not be read from restored configs! "
+                                "Expected [dag] static_genesis_event (DAG-PoA) or "
+                                "[blocks] static_genesis_block (chipchain/esbocs). "
+                                "Nodes will fail to load network without this value.")
                 try:
                     config_loader = get_config_loader()
                     config = config_loader.load_config_file(zerochain_config_path)
                     logger.error("zerochain_config_diagnostic",
                                sections=list(config.sections()),
                                dag_section_exists='dag' in config,
-                               static_genesis_event_in_config=config.get('dag', 'static_genesis_event', fallback='EMPTY') if 'dag' in config else 'NO_DAG_SECTION',
-                               note="Config file exists but static_genesis_event is missing or empty")
+                               blocks_section_exists='blocks' in config,
+                               static_genesis_event=config.get('dag', 'static_genesis_event', fallback='EMPTY') if 'dag' in config else 'NO_DAG_SECTION',
+                               static_genesis_block=config.get('blocks', 'static_genesis_block', fallback='EMPTY') if 'blocks' in config else 'NO_BLOCKS_SECTION',
+                               note="Config file exists but static genesis hash is missing or empty")
                 except Exception as diag_err:
                     logger.error("zerochain_config_diagnostic_failed",
                                error=str(diag_err),
                                note="Could not read config file for diagnostic")
                 
                 raise RuntimeError(
-                    f"CRITICAL: static_genesis_event not found in restored configs! "
+                    f"CRITICAL: static genesis hash not found in restored configs! "
                     f"Config path: {zerochain_config_path}. "
-                    f"Snapshot may be corrupted or configs were not restored correctly. "
-                    f"Cannot start nodes without static_genesis_event - they will fail to load network."
+                    f"Expected [dag] static_genesis_event or [blocks] static_genesis_block. "
+                    f"Snapshot may be corrupted or configs were not restored correctly."
                 )
             
             if not fee_addr:
@@ -1078,7 +1380,7 @@ class NetworkManager:
                 logger.info("fee_addr_not_in_phase1_snapshot",
                            config_path=str(main_config_path),
                            note="fee_addr not found in restored configs - this is expected for phase1 snapshot. "
-                                "Phase 2 will create fee_addr during ESBocs genesis.")
+                                "Phase 2 will create fee_addr during Chipchain genesis.")
             
             logger.info("genesis_event_read_from_configs",
                        static_genesis_hash=static_genesis_hash[:16],
@@ -1099,7 +1401,7 @@ class NetworkManager:
                                    zerochain_sections=list(zerochain_config.sections()),
                                    main_sections=list(main_config.sections()),
                                    zerochain_dag_section_exists='dag' in zerochain_config,
-                                   main_esbocs_section_exists='esbocs' in main_config,
+                                   main_chipchain_section_exists='chipchain' in main_config,
                                    note="Config contents after snapshot restore")
                 except Exception as diag_err:
                     logger.warning("config_contents_diagnostic_failed",
@@ -1414,7 +1716,7 @@ class NetworkManager:
                 self.compose.up(services=all_services, detach=True, wait=False, no_build=False)
                 await self.state_manager.wait_for_nodes_online(node_configs, timeout=self.timeouts.get('startup', 600))
         else:
-            logger.info("=== PHASE 2: Start MASTER (ESBocs Genesis with Single Validator) ===")
+            logger.info("=== PHASE 2: Start MASTER (Chipchain Genesis with Single Validator) ===")
             master_services = [f"node-{n.node_id}" for n in master_nodes]
             if not self.compose.are_services_running(master_services):
                 logger.info("starting_master_nodes_for_phase2", services=master_services)
@@ -1448,7 +1750,7 @@ class NetworkManager:
                         f"This should not happen - emission_hash must be set either: "
                         f"1. After phase1 YAML scenario execution, or "
                         f"2. After snapshot restore (via restore_emission_hash_from_snapshot). "
-                        f"Cannot proceed to ESBocs genesis without emission_hash."
+                        f"Cannot proceed to Chipchain genesis without emission_hash."
                     )
                 
                 # Use YAML scenario for phase2 genesis
@@ -1457,7 +1759,26 @@ class NetworkManager:
                 from ..scenarios.parser import ScenarioParser
                 
                 scenario_parser = ScenarioParser(self.base_path / "scenarios")
-                phase2_scenario = scenario_parser.load_scenario(f"genesis/{self._genesis_version_dir}/phase2_esbocs.yml")
+                
+                # Check for custom genesis scenario from suite
+                phase2_name = "phase2_chipchain.yml"
+                if hasattr(self, '_suite_custom_genesis_scenario') and self._suite_custom_genesis_scenario:
+                    phase2_name = self._suite_custom_genesis_scenario
+                
+                # Try custom scenarios dir first, then default
+                phase2_loaded = False
+                if hasattr(self, '_suite_custom_scenarios_dir') and self._suite_custom_scenarios_dir:
+                    for search_subdir in [f"genesis/{self._genesis_version_dir}", "genesis/v6.x", "genesis"]:
+                        custom_phase2_path = self._suite_custom_scenarios_dir / search_subdir / phase2_name
+                        if custom_phase2_path.exists():
+                            custom_parser = ScenarioParser(self._suite_custom_scenarios_dir)
+                            phase2_scenario = custom_parser.load_scenario(f"{search_subdir}/{phase2_name}")
+                            logger.info("using_custom_genesis_scenario", scenario=phase2_name, path=str(custom_phase2_path))
+                            phase2_loaded = True
+                            break
+                
+                if not phase2_loaded:
+                    phase2_scenario = scenario_parser.load_scenario(f"genesis/{self._genesis_version_dir}/{phase2_name}")
                 
                 # Get scenario debug setting from config
                 scenarios_config = self.config_loader.get_scenarios_config()
@@ -1470,6 +1791,10 @@ class NetworkManager:
                     resolved = (project_root / custom_tpl_raw).resolve()
                     if resolved.is_dir():
                         custom_templates_dirs.append(resolved)
+                # Also add suite's custom templates dir
+                if hasattr(self, '_suite_custom_templates_dir') and self._suite_custom_templates_dir:
+                    if self._suite_custom_templates_dir not in custom_templates_dirs:
+                        custom_templates_dirs.insert(0, self._suite_custom_templates_dir)
                 
                 executor = ScenarioExecutor(
                     node_cli_path=self.node_cli_path,
@@ -1523,7 +1848,7 @@ class NetworkManager:
                     node_configs=node_configs
                 )
                 
-                logger.info("esbocs_genesis_complete_with_pos_master_nodes",
+                logger.info("chipchain_genesis_complete_with_pos_master_nodes",
                            note="Phase2 genesis completed via YAML scenario")
             
         except Exception as e:
@@ -1534,7 +1859,7 @@ class NetworkManager:
                     logger.error("master_nodes_genesis_failed", error=str(e), traceback=traceback.format_exc())
                     # Dump logs for all running containers
                     import docker
-                    docker_client = docker.from_env()
+                    docker_client = docker.from_env(timeout=30)
                     for container in docker_client.containers.list(all=True):
                         if f"{self.compose.project_name}-node" in container.name:
                             log_path = f"/tmp/{container.name}.log"

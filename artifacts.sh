@@ -8,6 +8,7 @@ STAGE_ENV_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEB_PATH="$(realpath "$1")"
 CI_DIR="$(pwd)"
 TEST_DIR="$CI_DIR/tests/e2e"
+PROJECT_ROOT="$(cd "$CI_DIR/../.." && pwd)"
 WORK_DIR="${CI_DIR}/.stage-env-run"
 CACHE_DIR="${WORK_DIR}/cache"
 CFG="$WORK_DIR/stage-env.cfg"
@@ -35,7 +36,7 @@ echo "=== Stage Environment CI ==="
 echo "Package:  $DEB_PATH"
 echo "Tests:    $TEST_DIR"
 
-# Prepare writable work config with all paths pointing to CI work dir
+# Prepare ephemeral CI work config (never overwrite tracked tests/stage-env.cfg)
 mkdir -p "$WORK_DIR"
 sed \
   -e "s|^type = .*|type = local|" \
@@ -46,14 +47,16 @@ sed \
   -e "s|^snapshots_dir = .*|snapshots_dir = $CACHE_DIR/snapshots|" \
   "$STAGE_ENV_DIR/config/stage-env.cfg.default" > "$CFG"
 
+echo "Using ephemeral CI config: $CFG"
+
 cd "$STAGE_ENV_DIR"
 
 # Start network
 TEST_EXIT=0
-./stage-env --config "$CFG" start --wait --clean --rebuild -y || TEST_EXIT=$?
+./stage-env --config="$CFG" start --wait --clean --rebuild -y || TEST_EXIT=$?
 
 if [ "$TEST_EXIT" -eq 0 ]; then
-    ./stage-env --config "$CFG" status || true
+    ./stage-env --config="$CFG" status || true
 
     echo "=== Running E2E tests ==="
     ./stage-env --config "$CFG" run-tests --no-start-network --keep-running "$TEST_DIR" || TEST_EXIT=$?

@@ -16,6 +16,24 @@ logger = get_logger(__name__)
 
 class CLIStepExecutor(StepExecutor):
     """Executor for CLI command steps."""
+
+    @staticmethod
+    def _is_hollow_cli_output(output: str) -> bool:
+        """True when CLI produced empty JSON objects (broken net), not bare empty success."""
+        if output is None:
+            return False
+        text = output.strip()
+        if not text:
+            # Many commands (mempool proc_all, net go sync, …) return empty on success.
+            return False
+        try:
+            data = json.loads(text)
+        except (json.JSONDecodeError, TypeError):
+            return False
+        items = data if isinstance(data, list) else [data]
+        if not items:
+            return True
+        return all(isinstance(item, dict) and not item for item in items)
     
     @staticmethod
     def _detect_cli_error(output: str) -> bool:
@@ -49,6 +67,15 @@ class CLIStepExecutor(StepExecutor):
                 # Check "transfer": "False" pattern (tx_create failure indicator)
                 if item.get('transfer') == 'False':
                     return True
+                # Check tx_create: false (JSON boolean)
+                if item.get('tx_create') is False:
+                    return True
+                # Check find: false (mempool check negative result used as error)
+                if item.get('find') is False:
+                    return True
+                # Check emission: "False" (base tx create failure)
+                if item.get('emission') in ('False', False):
+                    return True
         except (json.JSONDecodeError, ValueError, TypeError):
             pass
         
@@ -64,6 +91,12 @@ class CLIStepExecutor(StepExecutor):
                     if isinstance(errors, list) and len(errors) > 0:
                         return True
                 if data.get('transfer') == 'False':
+                    return True
+                if data.get('tx_create') is False:
+                    return True
+                if data.get('emission') in ('False', False):
+                    return True
+                if data.get('find') is False:
                     return True
         except Exception:
             pass
@@ -107,6 +140,12 @@ class CLIStepExecutor(StepExecutor):
             'cannot ',
             'not enough',
             'insufficient',
+            'not placed in datum pool',
+            'tx_create: false',
+            'find: false',
+            'emission: false',
+            "can't place tx datum",
+            "can't place emission datum",
         ]
         for pattern in _PLAIN_ERROR_PATTERNS:
             if pattern in output_lower:
@@ -186,6 +225,28 @@ class CLIStepExecutor(StepExecutor):
         output = result["stdout"]
         exit_code = result["returncode"]
         has_output_error = False
+
+        # Hollow JSON replies (e.g. [{},{}] from node add when net is dead) are failures.
+        # Bare empty stdout with exit 0 is normal for many CLI commands.
+        hollow = self._is_hollow_cli_output(output)
+        expects_payload = bool(
+            step.contains or step.not_contains or step.save_node
+            or step.save_hash or step.save_wallet or step.save_token
+        )
+        if hollow and step.expect != "error":
+            raise ScenarioExecutionError(
+                f"CLI command returned hollow JSON output (exit {exit_code}). "
+                f"Node likely failed to initialize the requested net/chain.",
+                step=cmd[:100],
+                context={"output": repr(output[:200]), "stderr": result.get("stderr", "")[:300]}
+            )
+        if (not output or not str(output).strip()) and expects_payload and step.expect != "error" and exit_code == 0:
+            raise ScenarioExecutionError(
+                f"CLI command returned empty output but step expects payload "
+                f"(contains/save_*). Node/net may be uninitialized.",
+                step=cmd[:100],
+                context={"output": repr(output[:200]) if output else "''", "stderr": result.get("stderr", "")[:300]}
+            )
         
         # Check expectation FIRST - if command failed, don't try to extract data
         if step.expect == "success" and exit_code != 0:
@@ -198,8 +259,19 @@ class CLIStepExecutor(StepExecutor):
             # cellframe-node-cli always returns exit code 0 for successfully communicated
             # commands, even if the command handler returned an error code.
             # We must also check the output content for error indicators.
-            has_output_error = self._detect_cli_error(output) if exit_code == 0 else True
+            if exit_code != 0:
+                has_output_error = True
+            elif not output or not output.strip():
+                # Empty output when an error was expected is treated as an error indicator.
+                # cellframe-node-cli sometimes produces no output for failed commands
+                # (e.g. wallet new duplicate, token_emit with invalid args).
+                has_output_error = True
+            else:
+                has_output_error = self._detect_cli_error(output)
             if exit_code == 0 and not has_output_error:
+                logger.warning("expected_error_not_detected",
+                               command=cmd[:200],
+                               output_repr=repr(output[:500]))
                 raise ScenarioExecutionError(
                     f"CLI command succeeded: Expected error but got exit code 0 "
                     f"and no error indicators in output",

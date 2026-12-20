@@ -11,6 +11,7 @@ Direct instantiation of ConfigLoader is deprecated - use global manager instead.
 """
 
 import json
+import os
 import configparser
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -53,6 +54,8 @@ class NetworkTopology(BaseModel):
         round_attempts_max: int = Field(ge=1, default=2)
         round_attempt_timeout: int = Field(ge=1, default=5)
         consensus_debug: bool = Field(default=True)
+        use_chipmunk_aggregated: bool = Field(default=False)
+        validator_cert_type: str = Field(default="sig_dil")
     
     class Balancer(BaseModel):
         enabled: bool = False
@@ -133,38 +136,29 @@ class ConfigLoader:
     def load_stage_config(self) -> Dict[str, Any]:
         """
         Load stage-env configuration file.
-        
-        Config file must exist explicitly - no auto-creation.
-        Use custom config path with ConfigLoader(base_path, config_path) or
-        ensure stage-env.cfg exists in config/ directory.
-        
+
         Returns:
             Configuration dictionary with all default values
-            
+
         Raises:
             FileNotFoundError: If config file doesn't exist
         """
-        # Use custom config path if provided, otherwise use default
         if self.custom_config_path:
             config_file = self.custom_config_path
         else:
             config_file = self.config_dir / "stage-env.cfg"
-        
-        # Load config (no auto-creation - config must exist explicitly)
+
         if not config_file.exists():
             error_msg = f"Configuration file not found: {config_file}"
-            if not self.custom_config_path:
-                error_msg += f"\n\nDefault config location: {self.config_dir / 'stage-env.cfg'}"
-                error_msg += f"\nYou can copy from template: {self.config_dir / 'stage-env.cfg.default'}"
-                error_msg += f"\nOr specify custom config with --config option"
+            error_msg += f"\nPlease create stage-env.cfg or specify custom_config_path in constructor"
             logger.error("config_not_found", path=str(config_file))
             raise FileNotFoundError(error_msg)
-        
+
         config = configparser.ConfigParser()
         config.read(config_file)
-        
+
         logger.info("loaded_config", path=str(config_file))
-        
+
         # Convert to flat dictionary for Jinja2
         result = {}
         for section in config.sections():
@@ -176,12 +170,19 @@ class ConfigLoader:
                     result[key] = float(value) if '.' in value else int(value)
                 else:
                     result[key] = value
-        
+
         # Add aliases for config keys used in topology templates
         # Template uses 'network_name' but config has 'name' in [network] section
         if 'name' in result and 'network_name' not in result:
             result['network_name'] = result['name']
-        
+
+        # L-STAGE-4: the balancer URI is an internal-network token — allow
+        # overriding it via CF_BALANCER_URI so it never has to be committed.
+        balancer_uri_override = os.environ.get('CF_BALANCER_URI')
+        if balancer_uri_override:
+            result['uri'] = balancer_uri_override
+            logger.info("balancer_uri_overridden_by_env")
+
         logger.debug("config_loaded", keys=len(result))
         return result
     
@@ -200,7 +201,16 @@ class ConfigLoader:
             FileNotFoundError: If topology template doesn't exist
             ValueError: If topology is invalid
         """
-        template_file = self.topologies_dir / f"{name}.json.tpl"
+        # Check custom topology dir first
+        template_file = None
+        if hasattr(self, '_custom_topologies_dir') and self._custom_topologies_dir:
+            custom_file = self._custom_topologies_dir / f"{name}.json.tpl"
+            if custom_file.exists():
+                template_file = custom_file
+                logger.info("using_custom_topology", topology=name, path=str(template_file))
+        
+        if not template_file:
+            template_file = self.topologies_dir / f"{name}.json.tpl"
         
         if not template_file.exists():
             logger.error("topology_template_not_found", topology=name, 
@@ -407,11 +417,12 @@ class ConfigLoader:
             'artifacts_dir': 'artifacts',
             'cellframe_sdk_path': 'cellframe-sdk',
             'dap_sdk_path': 'dap-sdk',
+            'dap_tpl_path': 'tools/dap_tpl',
             'tools_base_url': 'https://pub.cellframe.net',
             'node_var_subdirs': 'log, lib/ca, lib/global_db, lib/wallet, lib/network',
             'cellframe_sdk_git': 'https://gitlab.demlabs.net/cellframe/cellframe-sdk.git',
             'dap_sdk_git': 'https://gitlab.demlabs.net/dap/dap-sdk.git',
-            'sdk_git_branch': 'master',
+            'sdk_git_branch': 'auto',
             'custom_templates_dir': '',
         }
         

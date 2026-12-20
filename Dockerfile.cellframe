@@ -160,6 +160,9 @@ RUN apt-get update && apt-get install -y \
     libpq-dev \
     faketime \
     iperf3 \
+    # ConfCall / AVReStream plugins (GStreamer, incl. libgstapp-1.0)
+    libgstreamer1.0-0 \
+    gstreamer1.0-plugins-base \
     && \
     # Install version-specific packages with fallbacks
     (apt-get -y install libjson-c5 || apt-get -y install libjson-c6 || apt-get -y install libjson-c-dev || true) && \
@@ -171,7 +174,7 @@ RUN apt-get update && apt-get install -y \
     && \
     # Install debug tools for debug and asan builds
     if [ "$BUILD_TYPE" = "debug" ] || [ "$BUILD_TYPE" = "asan" ]; then \
-        apt-get install -y htop strace gdb valgrind vim nano; \
+        apt-get install -y htop strace gdb valgrind vim nano libasan8; \
     fi && \
     rm -rf /var/lib/apt/lists/*
 
@@ -190,6 +193,29 @@ RUN apt-get update && \
 # Create systemctl stub for Docker (cellframe-node postinst tries to use systemctl)
 RUN echo '#!/bin/bash\nexit 0' > /usr/bin/systemctl && \
     chmod +x /usr/bin/systemctl
+
+# Download architecture-specific cellframe tools (optional, may fail if internal network is unavailable)
+RUN DPKG_ARCH=$(dpkg --print-architecture) \
+    && if [ "$DPKG_ARCH" = "arm64" ] || [ "$DPKG_ARCH" = "aarch64" ]; then \
+         ARCH_SUFFIX="arm64"; \
+       else \
+         ARCH_SUFFIX="amd64"; \
+       fi \
+    && echo "Building for architecture: ${DPKG_ARCH} -> ${ARCH_SUFFIX}" \
+    && (curl --connect-timeout 10 -O https://internal-pub.cellframe.net/linux/cellframe-tool-sign/feature/20325/cellframe-tool-sign-${ARCH_SUFFIX} \
+    && curl --connect-timeout 10 -O https://internal-pub.cellframe.net/linux/cellframe-tool-compose/feature/20325/cellframe-tool-compose-${ARCH_SUFFIX} \
+    && echo "cellframe-tool-sign-${ARCH_SUFFIX}" > /tmp/cf-tools-list \
+    && echo "cellframe-tool-compose-${ARCH_SUFFIX}" >> /tmp/cf-tools-list \
+    && while read -r f; do \
+         test -s "/$f" || { echo "M-STAGE-3: $f empty/truncated download"; exit 1; }; \
+         test "$(head -c 4 "/$f" | od -An -tx1 | tr -d ' \n')" = "7f454c46" || { \
+           echo "M-STAGE-3: $f is not an ELF binary (HTML error page?)"; exit 1; }; \
+       done < /tmp/cf-tools-list \
+    && chmod +x /cellframe-tool-compose-${ARCH_SUFFIX} \
+    && chmod +x /cellframe-tool-sign-${ARCH_SUFFIX} \
+    && ln -sf /cellframe-tool-sign-${ARCH_SUFFIX} /cellframe-tool-sign \
+    && ln -sf /cellframe-tool-compose-${ARCH_SUFFIX} /cellframe-tool-compose \
+    || echo "WARNING: Could not download cellframe tools from internal network, skipping")
 
 # Create cache directory for Cellframe packages (persistent across builds)
 RUN mkdir -p /var/cache/cellframe-packages
@@ -382,31 +408,9 @@ RUN set -x && \
         echo "ERROR: Package files not found after installation"; \
         exit 1; \
     fi && \
-    rm /tmp/cellframe-node.deb && \
-    \
-    # Install extra packages (plugins, tools, etc.) from packages/ directory
-    EXTRA_INSTALLED=0 && \
-    for pkg in /tmp/packages/*.deb; do \
-        [ ! -f "$pkg" ] && continue; \
-        BASENAME="$(basename "$pkg")"; \
-        [ "$BASENAME" = "$LOCAL_PACKAGE_NAME" ] && continue; \
-        echo "Installing extra package: $BASENAME" && \
-        set +e && \
-        DEBIAN_FRONTEND=noninteractive dpkg -i --force-depends --force-confold "$pkg" 2>&1; \
-        PKG_EXIT=$?; \
-        set -e && \
-        if [ "$PKG_EXIT" -ne 0 ]; then \
-            echo "Extra package $BASENAME had install errors (exit $PKG_EXIT), will fix later"; \
-        fi && \
-        EXTRA_INSTALLED=$((EXTRA_INSTALLED + 1)); \
-    done && \
-    if [ "$EXTRA_INSTALLED" -gt 0 ]; then \
-        echo "Installed $EXTRA_INSTALLED extra package(s), fixing dependencies..." && \
-        apt-get update -qq 2>&1 || true && \
-        DEBIAN_FRONTEND=noninteractive apt-get install -f -y -qq 2>&1 || true && \
-        DEBIAN_FRONTEND=noninteractive dpkg --configure -a 2>&1 || true && \
-        ldconfig; \
-    fi
+    rm /tmp/cellframe-node.deb
+    # Extra plugin .deb files stay in /tmp/packages/ for a later RUN after
+    # cellframe-node dpkg state is repaired (early install gets purged by apt-get -f).
 
 # Copy modular configs to disable production networks
 # Using cellframe-node.cfg.d/ approach - proper modular configuration
@@ -453,6 +457,24 @@ RUN set +e && \
     # Update package lists and fix broken dependencies
     apt-get update -qq 2>&1 || true && \
     DEBIAN_FRONTEND=noninteractive apt-get install -f -y -qq 2>&1 || true && \
+    true
+
+# Install extra packages (confcall/avrestream plugins) after cellframe-node is configured.
+# Installing them before apt-get -f above causes apt to remove them as broken deps.
+RUN set +e && \
+    EXTRA_INSTALLED=0 && \
+    for pkg in /tmp/packages/*.deb; do \
+        [ ! -f "$pkg" ] && continue; \
+        BASENAME="$(basename "$pkg")"; \
+        [ "$BASENAME" = "cellframe-node.deb" ] && continue; \
+        echo "Installing extra package: $BASENAME" && \
+        DEBIAN_FRONTEND=noninteractive dpkg -i --force-depends --force-confold "$pkg" 2>&1; \
+        EXTRA_INSTALLED=$((EXTRA_INSTALLED + 1)); \
+    done && \
+    if [ "$EXTRA_INSTALLED" -gt 0 ]; then \
+        DEBIAN_FRONTEND=noninteractive dpkg --configure -a --force-depends 2>&1 || true && \
+        ldconfig; \
+    fi && \
     true
 
 # Install Python dependencies for testing (CF20 compatible)
