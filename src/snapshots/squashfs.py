@@ -82,6 +82,29 @@ class SquashfsSnapshot(BaseSnapshot):
                    overlayfs_available=self.has_overlayfs,
                    compression=self.compression or "none")
     
+    async def _reset_cache_trees(self, reset_configs: bool = True) -> bool:
+        uid, gid = os.getuid(), os.getgid()
+        targets = ["/cache/data"] + (["/cache/configs"] if reset_configs else [])
+        shell_cmd = (
+            f"rm -rf {' '.join(targets)} && "
+            f"mkdir -p {' '.join(targets)} && "
+            f"chown -R {uid}:{gid} {' '.join(targets)}"
+        )
+        if await self._docker_root_shell(shell_cmd):
+            return True
+        # Fallback when docker is unavailable
+        rels = ["data"] + (["configs"] if reset_configs else [])
+        for rel in rels:
+            target = self.cache_path / rel
+            try:
+                if target.exists():
+                    await asyncio.to_thread(shutil.rmtree, target, ignore_errors=True)
+                target.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                logger.error("cache_tree_reset_failed", path=str(target), error=str(exc))
+                return False
+        return True
+
     def _check_tool(self, tool: str) -> bool:
         """Check if a command-line tool is available."""
         try:
@@ -180,6 +203,10 @@ class SquashfsSnapshot(BaseSnapshot):
         exclude_file = Path(tempfile.mkstemp(suffix='.exclude', prefix='squashfs_')[1])
         
         try:
+            # Node containers create root-owned 700 dirs under data; chown the
+            # trees to the host user so mksquashfs can read everything.
+            await self.prepare_cache_access(["data", "configs"])
+
             # Write exclude patterns to file
             # Exclude run/ directories (contain Unix sockets, symlinks and PID files that are runtime-specific)
             # CRITICAL: Must exclude entire run/ directory to prevent Unix socket files from being included
@@ -376,9 +403,10 @@ class SquashfsSnapshot(BaseSnapshot):
         temp_extract_dir = Path(tempfile.mkdtemp(prefix="squashfs_extract_"))
         
         try:
-            # Extract squashfs to temp directory - need sudo as files are owned by root
+            # Extract squashfs as the current user. Snapshots are created after
+            # chowning the cache trees to the host user, so no sudo is required.
             proc = await asyncio.create_subprocess_exec(
-                "sudo", "unsquashfs",
+                "unsquashfs",
                 "-f",  # force overwrite
                 "-no-xattrs",  # don't restore extended attributes
                 "-d", str(temp_extract_dir),  # destination
@@ -386,96 +414,53 @@ class SquashfsSnapshot(BaseSnapshot):
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE
             )
-            
+
             stdout, stderr = await proc.communicate()
-            
+
             if proc.returncode != 0:
                 logger.error("squashfs_restore_failed",
                             name=name,
-                            error=stderr.decode())
+                            error=stderr.decode(errors="replace"))
                 return False
-            
+
+            configs_snapshot_dir = temp_extract_dir / "configs"
+
+            # Reset data/configs safely (old files may be root-owned) before copy
+            if not await self._reset_cache_trees(reset_configs=configs_snapshot_dir.exists()):
+                return False
+
             # Restore data directory
             data_snapshot_dir = temp_extract_dir / "data"
             if data_snapshot_dir.exists():
-                # Clean existing data
-                if data_path.exists():
-                    logger.debug("squashfs_cleaning_existing_data")
-                    try:
-                        proc = await asyncio.create_subprocess_exec(
-                            "sudo", "rm", "-rf", str(data_path),
-                            stdout=asyncio.subprocess.PIPE,
-                            stderr=asyncio.subprocess.PIPE
-                        )
-                        await proc.communicate()
-                    except Exception:
-                        await asyncio.to_thread(shutil.rmtree, data_path, ignore_errors=True)
-                
-                data_path.mkdir(parents=True, exist_ok=True)
-                # Use custom copy function that skips Unix socket files
                 await asyncio.to_thread(self._copytree_skip_sockets, data_snapshot_dir, data_path, dirs_exist_ok=True)
             else:
                 # Legacy snapshot format - data directly in extract_dir
                 logger.debug("squashfs_legacy_snapshot_format")
-                if data_path.exists():
-                    await asyncio.to_thread(shutil.rmtree, data_path, ignore_errors=True)
-                data_path.mkdir(parents=True, exist_ok=True)
-                # Use custom copy function that skips Unix socket files
                 await asyncio.to_thread(self._copytree_skip_sockets, temp_extract_dir, data_path, dirs_exist_ok=True)
-            
+
             # Restore configs directory if it exists in snapshot
             # CRITICAL: MUST restore configs from snapshot!
             # Snapshot contains configs with correct static_genesis_event
             # After restore, configs will be preserved unless explicitly regenerated
-            configs_snapshot_dir = temp_extract_dir / "configs"
             if configs_snapshot_dir.exists():
                 logger.info("squashfs_restoring_configs",
                            note="Restoring configs from snapshot to get static_genesis_event")
-                
-                # Clean existing configs first (only for nodes in snapshot)
-                if configs_path.exists():
-                    config_dirs = [d for d in configs_snapshot_dir.iterdir() 
-                                  if d.is_dir() and not d.name.startswith('.')]
-                    for config_dir in config_dirs:
-                        target_config_dir = configs_path / config_dir.name
-                        if target_config_dir.exists():
-                            await asyncio.to_thread(shutil.rmtree, target_config_dir, ignore_errors=True)
-                else:
-                    configs_path.mkdir(parents=True, exist_ok=True)
-                
-                # Restore configs (use custom copy to skip any socket files)
                 await asyncio.to_thread(self._copytree_skip_sockets, configs_snapshot_dir, configs_path, dirs_exist_ok=True)
-                
+
                 logger.info("squashfs_configs_restored",
                            note="Configs restored from snapshot with static_genesis_event")
             else:
                 logger.debug("squashfs_no_configs_in_snapshot",
                            note="Legacy snapshot or configs not included")
-            
-            # Fix ownership to current user (files were extracted as root)
-            import os
-            uid = os.getuid()
-            gid = os.getgid()
-            
-            for path in [data_path, configs_path]:
-                if path.exists():
-                    proc = await asyncio.create_subprocess_exec(
-                        "sudo", "chown", "-R", f"{uid}:{gid}", str(path),
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE
-                    )
-                    await proc.communicate()
-            
+
             # Remove stale MDBX lock files — restored from snapshot they
             # reference PIDs that no longer exist and block new processes.
             if data_path.exists():
-                proc = await asyncio.create_subprocess_exec(
-                    "sudo", "find", str(data_path),
-                    "-name", "mdbx.lck", "-delete",
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-                await proc.communicate()
+                for lock_file in data_path.rglob("mdbx.lck"):
+                    try:
+                        lock_file.unlink()
+                    except OSError as exc:
+                        logger.warning("mdbx_lock_remove_failed", path=str(lock_file), error=str(exc))
 
             logger.info("squashfs_restore_complete", name=name)
             return True

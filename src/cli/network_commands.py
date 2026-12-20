@@ -105,24 +105,21 @@ def register_commands(app: typer.Typer, base_path: Path, get_config_path: Callab
             cert_gen = CertGenerator(base_path, certs_dir=certs_dir)
             cert_gen.clean()
 
-            # Clean snapshots so genesis can run from scratch
+            # Clean snapshots so genesis can run from scratch.  Remove every
+            # snapshot artifact regardless of configured/auto-detected backend:
+            # stage-env may have switched between squashfs and filesystem modes.
             snapshots_config = config_loader.get_suite_isolation_config()
             snapshots_dir = (base_path / snapshots_config.get("snapshots_dir", "../../cache/snapshots")).resolve()
             if snapshots_dir.exists():
-                from ..snapshots.manager import SnapshotManager, SnapshotMode
-                mode_str = snapshots_config.get("mode", "filesystem").lower()
-                mode_map = {
-                    "disabled": SnapshotMode.DISABLED,
-                    "recreate": SnapshotMode.RECREATE,
-                    "filesystem": SnapshotMode.FILESYSTEM,
-                    "squashfs": SnapshotMode.SQUASHFS,
-                }
-                snapshot_mode = mode_map.get(mode_str, SnapshotMode.FILESYSTEM)
-                snapshot_mgr = SnapshotManager(base_path, snapshots_config, mode=snapshot_mode)
-                async def _clean_snapshots():
-                    for name in await snapshot_mgr.list_snapshots():
-                        await snapshot_mgr.delete_snapshot(name)
-                asyncio.run(_clean_snapshots())
+                import shutil
+                for entry in snapshots_dir.iterdir():
+                    try:
+                        if entry.is_dir():
+                            shutil.rmtree(entry)
+                        else:
+                            entry.unlink()
+                    except OSError as e:
+                        print_warning(_("Failed to remove snapshot {}: {}").format(entry, e))
                 print_info(_("Snapshots cleaned"))
 
         # NetworkManager will use global config loader

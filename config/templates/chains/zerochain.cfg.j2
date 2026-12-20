@@ -8,9 +8,18 @@ load_priority=0
 datum_types=[token,emission,ca,decree]
 default_datum_types=[token,emission,ca,decree]
 # mempool_auto_types specifies which datum types can be processed by proc_all
-# Required for genesis event creation when is_add_directly=true
+# Required for genesis event creation through the round consensus path
 mempool_auto_types=[token,emission,ca,decree]
-consensus={{ consensus_section | default('dag_poa') }}
+{% set main_consensus = consensus_section | default('dag_poa') %}
+{% if zerochain_consensus_section is defined %}
+{% set zc_consensus = zerochain_consensus_section %}
+{% elif main_consensus == 'esbocs' %}
+{# Legacy 5.x: mainchain uses ESBocs, zerochain uses DAG-PoA #}
+{% set zc_consensus = 'dag_poa' %}
+{% else %}
+{% set zc_consensus = main_consensus %}
+{% endif %}
+consensus={{ zc_consensus }}
 # Authorized nodes have special permissions (can write to nodelist, mempool)
 # This MUST be in zerochain [chain] section for node add command to work
 # Read by dap_chain.c for zerochain only (id=0)
@@ -25,9 +34,9 @@ storage_dir=../../../var/lib/network/{{ network_name | default('stagenet') }}/ze
 is_single_line=true
 is_celled=false
 # is_add_directly: Controls whether events are added directly or via confirmation round
-# Production-like mode: use false to require multi-node confirmation via DAG-PoA round consensus
-# Genesis events are created manually via dag event sign + dag round complete
-is_add_directly={{ is_add_directly | default('true', true) }}
+# Production-like mode: false requires multi-node confirmation via DAG-PoA round consensus
+# Genesis events are created via dag round complete / automatic round confirmation
+is_add_directly={{ is_add_directly | default('false', true) }}
 datum_add_hashes_count=1
 # Enable detailed debug logging for DAG consensus (includes datums table operations)
 debug_more=true
@@ -35,7 +44,7 @@ debug_more=true
 static_genesis_event={{ static_genesis_event | default('', true) }}
 is_static_genesis_event={{ is_static_genesis_event | default('false', true) }}
 
-{% if consensus_section == 'dag_poa' or consensus_section is not defined %}
+{% if zc_consensus == 'dag_poa' %}
 [dag-poa]
 # Use {network}.root prefix for ROOT node consensus certificates
 # Root nodes participate ONLY in DAG-PoA (zerochain), NOT in ESBocs
@@ -54,7 +63,7 @@ confirmations_timeout=15
 wait_sync_before_complete=30
 auto_confirmation=true
 auto_round_complete=true
-{% elif consensus_section == 'chipchain' %}
+{% elif zc_consensus == 'chipchain' %}
 [chipchain]
 consensus_debug={{ consensus_debug | default('true', true) }}
 min_validators_count={{ min_validators_count | default(2, true) }}
