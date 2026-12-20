@@ -4,7 +4,7 @@
 # Output: wallet_addr variable
 
 test:
-  - cli: wallet info -w {{wallet_name}}
+  - cli: wallet info -w {{wallet_name}} -net {{network_name}}
     node: "{{target_node|node1}}"
     save_wallet: wallet_addr
 

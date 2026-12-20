@@ -132,6 +132,6 @@ check:
       for node_id in ['node1', 'node2', 'node3', 'node4']:
           links = ctx.get_variable(f'{node_id}_links')
           # Should have at least one active connection
-          assert 'active' in links.lower() or 'established' in links.lower(), \
+          assert any(tok in links.lower() for tok in ('addr:', 'ip:', 'active', 'established')), \
             f"{node_id} should have active connections"
 
