@@ -14,14 +14,24 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 CACHE_DIR="$PROJECT_ROOT/cache"
+PROJECT_NAME="${CELLFRAME_STAGE_PROJECT:-cellframe-stage}"
 
 echo "🧹 Cleaning stage-env test environment..."
 
-# Stop any running containers first
+# Stop any running containers first. stage-env creates compose containers under
+# an explicit project name (-p), so compose down without -p misses them.
 echo "📦 Stopping Docker containers..."
 cd "$SCRIPT_DIR"
-docker compose -f docker-compose.generated.yml down --remove-orphans 2>/dev/null || true
-docker compose down --remove-orphans 2>/dev/null || true
+if [ -f docker-compose.generated.yml ]; then
+    docker compose -p "$PROJECT_NAME" -f docker-compose.generated.yml down --remove-orphans 2>/dev/null || true
+fi
+docker compose -p "$PROJECT_NAME" down --remove-orphans 2>/dev/null || true
+# Remove leftovers from stale/parallel runs or after generated compose cleanup
+STALE_CONTAINERS=$(docker ps -aq --filter "label=com.docker.compose.project=${PROJECT_NAME}" 2>/dev/null || true)
+if [ -n "$STALE_CONTAINERS" ]; then
+    docker rm -f $STALE_CONTAINERS >/dev/null 2>&1 || true
+fi
+docker network rm "${PROJECT_NAME}_stagenet" 2>/dev/null || true
 
 # Use Docker to remove root-owned files (no sudo needed)
 echo "🗑️  Removing data directories via Docker..."
