@@ -373,9 +373,13 @@ class ConfigGenerator:
                 'esbocs': 'esbocs',
                 'pos': 'esbocs',  # backward compat: pos maps to esbocs section name
             }.get(consensus_type_raw, consensus_type_raw)
+            # Zerochain consensus differs from mainchain on legacy 5.x:
+            # mainchain is ESBocs, while zerochain is DAG-PoA.
+            zerochain_consensus_section = 'dag_poa' if consensus_section == 'esbocs' else consensus_section
             logger.info("consensus_section_derived",
                        consensus_type=consensus_type_raw,
-                       consensus_section=consensus_section)
+                       consensus_section=consensus_section,
+                       zerochain_consensus_section=zerochain_consensus_section)
 
             # ChipChain zerochain uses auth_certs_prefix=<net>.root and loads
             # stagenet.root.0 .. root.(N-1) for each validators_addrs entry.
@@ -403,8 +407,9 @@ class ConfigGenerator:
             # CRITICAL: genesis_mode, static_genesis_event, fee_addr will be set per-node
             # All parameters are configurable via topology.consensus section
             base_chain_context = {
-                # Consensus section name (determines [chipchain] or [esbocs] in chain configs)
+                # Consensus section name (determines [chipchain] or [esbocs] in mainchain configs)
                 'consensus_section': consensus_section,
+                'zerochain_consensus_section': zerochain_consensus_section,
                 # Validator addresses
                 'validators_addrs': zerochain_validators_addrs,
                 'mainchain_validators_addrs': master_validator_addrs,  # Used for mainchain (master node addresses)

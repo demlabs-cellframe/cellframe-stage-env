@@ -235,13 +235,6 @@ test:
         save_to: "_node_list_{{_verify_node_idx}}"
       - print: "Node list on {{_verify_node}} verified"
 
-  # Set auth_certs_number_verify=1 on all nodes so single-signer genesis events
-  # (created by seed node during DAG-PoA phase) pass verification on sync targets.
-  - config: "{{network_name}}/zerochain"
-    nodes: "{{_active_nodes}}"
-    set:
-      auth_certs_number_verify: "1"
-  
   - docker_op: restart
     services: "{{_active_nodes}}"
   
@@ -261,7 +254,7 @@ test:
           - cli: "chain seed -net {{network_name}} -chain main on"
             node: "{{_seed_node}}"
   
-  - print: "seed_mode enabled via CLI on seed nodes, auth_certs_number_verify=1 on all active nodes"
+  - print: "seed_mode enabled via CLI on seed nodes"
 
   # Create wallets dynamically for all nodes
   - group: Create wallets
@@ -470,8 +463,6 @@ test:
             node: "{{_seed_node}}"
           - cli: "chain seed -net {{network_name}} -chain main off"
             node: "{{_seed_node}}"
-  
-  # Keep auth_certs_number_verify=1 — genesis seed events carry a single cert signature.
   
   - group: Create stake orders for validators
     steps:

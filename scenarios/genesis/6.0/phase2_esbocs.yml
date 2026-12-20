@@ -149,11 +149,6 @@ test:
       is_static_genesis_block: "true"
       fee_addr: "{{fee_addr}}"
   
-  - config: "{{network_name}}/zerochain"
-    nodes: "{{root_nodes}}"
-    set:
-      auth_certs_number_verify: "1"
-  
   - config: "cellframe-node"
     nodes: "{{seed_nodes}}"
     set:

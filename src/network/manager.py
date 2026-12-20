@@ -338,6 +338,20 @@ class NetworkManager:
     def _default_phase1_name(self) -> str:
         return f"phase1_zerochain_genesis_{self.topology.network.name}"
 
+    def _default_phase2_scenario(self) -> str:
+        """Pick the phase2 genesis scenario matching chain consensus and version."""
+        consensus_type = getattr(self.topology.consensus, 'type', 'chipchain')
+        candidates = (
+            ["phase2_esbocs.yml", "phase2_chipchain.yml"]
+            if consensus_type in ("esbocs", "pos")
+            else ["phase2_chipchain.yml", "phase2_esbocs.yml"]
+        )
+        genesis_dir = self.base_path / "scenarios" / "genesis" / self._genesis_version_dir
+        for name in candidates:
+            if (genesis_dir / name).exists():
+                return name
+        return candidates[0]
+
     def _remap_seed_nodes_for_shard(self, node_configs) -> None:
         """Adapt snapshot data for the current shard subnet.
 
@@ -1118,6 +1132,11 @@ class NetworkManager:
                                 )
                                 containers_shutdown = True
                                 
+                                # Make root-owned node data readable by the host
+                                # verifier/snapshot code before inspecting paths.
+                                if getattr(self.snapshot_manager, 'snapshot', None):
+                                    await self.snapshot_manager.snapshot.prepare_cache_access(["data", "configs"])
+
                                 # CRITICAL: Verify that chain files and configs exist before creating snapshot
                                 logger.info("verifying_chain_files_and_configs_before_snapshot")
                                 from pathlib import Path
@@ -1761,7 +1780,10 @@ class NetworkManager:
                 scenario_parser = ScenarioParser(self.base_path / "scenarios")
                 
                 # Check for custom genesis scenario from suite
-                phase2_name = "phase2_chipchain.yml"
+                phase2_name = self._default_phase2_scenario()
+                logger.info("phase2_scenario_selected", scenario=phase2_name,
+                            consensus_type=getattr(self.topology.consensus, 'type', 'unknown'),
+                            genesis_version=self._genesis_version_dir)
                 if hasattr(self, '_suite_custom_genesis_scenario') and self._suite_custom_genesis_scenario:
                     phase2_name = self._suite_custom_genesis_scenario
                 
